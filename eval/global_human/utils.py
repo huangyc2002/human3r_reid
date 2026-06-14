@@ -19,6 +19,9 @@ import imageio.v2 as iio
 from matplotlib.figure import Figure
 from itertools import product
 
+DPMESH_H36M_EVAL_JOINT = (1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16)
+DPMESH_H36M_ROOT_JOINT_IDX = 0
+
 def todevice(batch, device, callback=None, non_blocking=False):
     """Transfer some variables to another device (i.e. GPU, CPU:torch, CPU:numpy).
 
@@ -282,9 +285,48 @@ def process_directory(directory):
     results = []
     for root, _, files in os.walk(directory):
         for file in sorted(files):
-            if file.endswith(".txt"):
+            if file.endswith(".txt") and file != "_error_log.txt":
                 file_path = os.path.join(root, file)
                 result = extract_metrics(file_path)
+                if result[0] > 0:
+                    results.append(result)
+    return results
+
+
+def extract_dpmesh_metrics(file_path):
+    with open(file_path, "r") as file:
+        content = file.read()
+
+    matches = re.findall(
+        r'n_human: (\d+).*?DPMesh-MPJPE: ([\d.]+), DPMesh-PA-MPJPE: ([\d.]+), DPMesh-MPVPE: ([\d.]+)',
+        content
+    )
+    if not matches:
+        return 0, 0.0, 0.0, 0.0
+
+    total_humans = 0
+    weighted_sums = [0.0] * 3
+    for match in matches:
+        n_human = int(match[0])
+        metrics = [float(x) for x in match[1:]]
+        total_humans += n_human
+        for i, metric in enumerate(metrics):
+            weighted_sums[i] += metric * n_human
+
+    if total_humans == 0:
+        return 0, 0.0, 0.0, 0.0
+
+    averages = [ws / total_humans for ws in weighted_sums]
+    return total_humans, *averages
+
+
+def process_dpmesh_directory(directory):
+    results = []
+    for root, _, files in os.walk(directory):
+        for file in sorted(files):
+            if file.endswith(".txt") and file != "_error_log.txt":
+                file_path = os.path.join(root, file)
+                result = extract_dpmesh_metrics(file_path)
                 if result[0] > 0:
                     results.append(result)
     return results
@@ -301,6 +343,19 @@ def calculate_averages(results):
     weighted_sums = [sum(r[i] * r[0] for r in results) for i in range(1, 17)]
     averages = [ws / total_humans for ws in weighted_sums]
     
+    return total_humans, *averages
+
+
+def calculate_dpmesh_averages(results):
+    if not results:
+        return 0, 0.0, 0.0, 0.0
+
+    total_humans = sum(r[0] for r in results)
+    if total_humans == 0:
+        return 0, 0.0, 0.0, 0.0
+
+    weighted_sums = [sum(r[i] * r[0] for r in results) for i in range(1, 4)]
+    averages = [ws / total_humans for ws in weighted_sums]
     return total_humans, *averages
 
 def visualize(
@@ -385,8 +440,15 @@ def write_log(log_path, dataset, seq, counter, metrics):
             f"Foot-Sliding: {avg_per_human(metrics['fs']):.1f}, "
             f"Precision: {metrics['precision']:.1f}, "
             f"Recall: {metrics['recall']:.1f}, "
-            f"F1-Score: {metrics['f1_score']:.1f}\n"
+            f"F1-Score: {metrics['f1_score']:.1f}"
         )
+        if "dpmesh_mpjpe" in metrics:
+            f.write(
+                f", DPMesh-MPJPE: {avg_per_human(metrics['dpmesh_mpjpe']):.1f}, "
+                f"DPMesh-PA-MPJPE: {avg_per_human(metrics['dpmesh_pa_mpjpe']):.1f}, "
+                f"DPMesh-MPVPE: {avg_per_human(metrics['dpmesh_mpvpe']):.1f}"
+            )
+        f.write("\n")
 
 def get_summary_log(summary):
     """Generate summary log for evaluation results"""
@@ -417,6 +479,18 @@ def get_summary_log(summary):
         f"  Precision:   {summary[14]:6.1f}\n"
         f"  Recall:      {summary[15]:6.1f}\n"
         f"  F1-Score:    {summary[16]:6.1f}\n"
+        f"{'='*32}\n"
+    )
+
+
+def get_dpmesh_summary_log(summary):
+    return (
+        f"DPMESH-COMPATIBLE SUMMARY\n"
+        f"{'='*3}DPMESH-COMPATIBLE SUMMARY{'='*3}\n"
+        f"Total Matched Humans: {summary[0]}\n"
+        f"  MPJPE:       {summary[1]:6.2f}\n"
+        f"  PA-MPJPE:    {summary[2]:6.2f}\n"
+        f"  MPVPE:       {summary[3]:6.2f}\n"
         f"{'='*32}\n"
     )
     
@@ -689,6 +763,48 @@ def eval_camcoord(batch, pelvis_idxs=[1, 2], fps=30):
         "rt_error": rt_error,
     }
     return camcoord_metrics
+
+
+def load_dpmesh_h36m_regressor(device):
+    candidates = [
+        os.environ.get("DPMESH_H36M_REGRESSOR", ""),
+        "/data/ckpt/huangyuchen/DPMesh-main/data/Human36M/J_regressor_h36m_correct.npy",
+        "/data/ckpt/huangyuchen/SAT-HMR/weights/smpl_data/smpl/J_regressor_h36m_correct.npy",
+        "src/models/smpl/J_regressor_h36m.npy",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            regressor = np.load(path).astype(np.float32)
+            print(f"Using DPMesh H36M regressor: {path}")
+            return torch.from_numpy(regressor).to(device)
+    raise FileNotFoundError("Could not find a H36M joint regressor for DPMesh metrics.")
+
+
+def eval_dpmesh_camcoord(batch, h36m_regressor, smpl_root_regressor):
+    pred_verts = batch["pred_v3d"]
+    target_verts = batch["target_v3d"]
+    h36m_regressor = h36m_regressor.to(pred_verts.device, pred_verts.dtype)
+    smpl_root_regressor = smpl_root_regressor.to(pred_verts.device, pred_verts.dtype)
+
+    pred_h36m = torch.einsum("jv,bvk->bjk", h36m_regressor, pred_verts)
+    target_h36m = torch.einsum("jv,bvk->bjk", h36m_regressor, target_verts)
+    pred_h36m = pred_h36m - pred_h36m[:, DPMESH_H36M_ROOT_JOINT_IDX:DPMESH_H36M_ROOT_JOINT_IDX + 1]
+    target_h36m = target_h36m - target_h36m[:, DPMESH_H36M_ROOT_JOINT_IDX:DPMESH_H36M_ROOT_JOINT_IDX + 1]
+    pred_h36m = pred_h36m[:, DPMESH_H36M_EVAL_JOINT]
+    target_h36m = target_h36m[:, DPMESH_H36M_EVAL_JOINT]
+    pred_h36m_aligned = batch_compute_similarity_transform_torch(pred_h36m, target_h36m)
+
+    pred_root = torch.einsum("v,bvk->bk", smpl_root_regressor, pred_verts).unsqueeze(1)
+    target_root = torch.einsum("v,bvk->bk", smpl_root_regressor, target_verts).unsqueeze(1)
+    pred_verts_rootrel = pred_verts - pred_root
+    target_verts_rootrel = target_verts - target_root
+
+    m2mm = 1000
+    return {
+        "dpmesh_mpjpe": compute_jpe(pred_h36m, target_h36m) * m2mm,
+        "dpmesh_pa_mpjpe": compute_jpe(pred_h36m_aligned, target_h36m) * m2mm,
+        "dpmesh_mpvpe": compute_jpe(pred_verts_rootrel, target_verts_rootrel) * m2mm,
+    }
 
 def eval_global(batch, subsample=1):
     """Follow WHAM, the input has skipped invalid frames

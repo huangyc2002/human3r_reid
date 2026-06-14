@@ -6,7 +6,17 @@
 
 import torch
 import torch.nn.functional as F
-import roma
+
+
+def _import_roma():
+    try:
+        import roma
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "roma is required only for rotation/SMPL postprocess functionality. "
+            "Install it with: pip install roma"
+        ) from exc
+    return roma
 
 def postprocess(out, depth_mode, conf_mode, pos_z=False):
     """
@@ -206,5 +216,6 @@ def rot6d_to_rotmat(x, naive_mode=False):
         x = x.reshape(-1,2,3).permute(0, 2, 1).contiguous() # (nvh, num_joints*6) -> (nvh*num_joints, 3, 2) # inherited from MHMR
     else:
         x = x.reshape(-1,3,2).contiguous() # (nvh, num_joints*6) -> (nvh*num_joints, 3, 2)
+    roma = _import_roma()
     y = roma.special_gramschmidt(x, epsilon=1e-6) # (nvh*num_joints, 3, 3)
     return y

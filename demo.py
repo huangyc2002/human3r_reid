@@ -5,8 +5,8 @@ Modified from CUT3R: https://github.com/CUT3R/CUT3R
 Online Human-Scene Reconstruction Inference and Visualization Script
 
 This script performs inference using the ARCroco3DStereo model and visualizes the
-resulting 3D scene point clouds and SMPLX sequences with the SceneHumanViewer. 
-Use the command-line arguments to adjust parameters 
+resulting 3D scene point clouds and SMPLX sequences with the SceneHumanViewer.
+Use the command-line arguments to adjust parameters
 such as the model checkpoint path, image sequence directory, image size, device, etc.
 
 Example:
@@ -50,6 +50,18 @@ def parse_args():
         type=str,
         default="",
         help="Path to the directory containing the image sequence.",
+    )
+    parser.add_argument(
+        "--start_time",
+        type=str,
+        default=None,
+        help="Optional clip start time in seconds or HH:MM:SS(.sss). Default: from the beginning.",
+    )
+    parser.add_argument(
+        "--end_time",
+        type=str,
+        default=None,
+        help="Optional clip end time in seconds or HH:MM:SS(.sss). Default: until the end.",
     )
     parser.add_argument(
         "--device",
@@ -109,8 +121,8 @@ def parse_args():
         help="Subsample factor for input images. Default is 1 (use all images).",
     )
     parser.add_argument(
-        "--reset_interval", 
-        type=int, 
+        "--reset_interval",
+        type=int,
         default=10000000
         )
     parser.add_argument(
@@ -143,18 +155,96 @@ def parse_args():
         default=10,
         help="Mask morphology for the viewer",
     )
+    parser.add_argument(
+        "--stabilize_humans",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply geometry-based SMPL ID tracking and world-space translation smoothing.",
+    )
+    parser.add_argument(
+        "--track_max_age",
+        type=int,
+        default=5,
+        help="Frames to keep an unmatched human track alive during stabilization.",
+    )
+    parser.add_argument(
+        "--track_2d_gate",
+        type=float,
+        default=0.25,
+        help="Max 2D center displacement as a fraction of image diagonal for track matching.",
+    )
+    parser.add_argument(
+        "--track_3d_gate",
+        type=float,
+        default=1.5,
+        help="Base max world-space displacement in meters for track matching.",
+    )
+    parser.add_argument(
+        "--track_shape_gate",
+        type=float,
+        default=3.0,
+        help="Max SMPL shape distance for track matching.",
+    )
+    parser.add_argument(
+        "--track_lost_age",
+        type=int,
+        default=180,
+        help="Frames to keep a lost identity for token-based re-activation.",
+    )
+    parser.add_argument(
+        "--track_token_gate",
+        type=float,
+        default=0.85,
+        help="Max cosine distance for token-assisted active-track matching.",
+    )
+    parser.add_argument(
+        "--track_lost_token_gate",
+        type=float,
+        default=0.55,
+        help="Max cosine distance for re-activating a lost track by SMPL token.",
+    )
+    parser.add_argument(
+        "--track_token_weight",
+        type=float,
+        default=1.0,
+        help="Token distance weight in active-track matching cost.",
+    )
+    parser.add_argument(
+        "--track_debug_frames",
+        type=str,
+        default="",
+        help="Comma-separated frame ids for SMPL tracker diagnostics, e.g. 98,99,100.",
+    )
+    parser.add_argument(
+        "--smooth_transl_alpha",
+        type=float,
+        default=0.35,
+        help="EMA weight for measured world-space human translation.",
+    )
+    parser.add_argument(
+        "--smooth_shape_alpha",
+        type=float,
+        default=0.02,
+        help="EMA weight for per-ID SMPL shape stabilization.",
+    )
+    parser.add_argument(
+        "--smooth_max_step",
+        type=float,
+        default=0.8,
+        help="Max accepted world-space translation update per frame before clamping.",
+    )
     return parser.parse_args()
 
 
 def prepare_input(
-    img_paths, 
-    img_mask, 
-    size, 
-    raymaps=None, 
-    raymap_mask=None, 
-    revisit=1, 
-    update=True, 
-    img_res=None, 
+    img_paths,
+    img_mask,
+    size,
+    raymaps=None,
+    raymap_mask=None,
+    revisit=1,
+    update=True,
+    img_res=None,
     reset_interval=100
 ):
     """
@@ -178,11 +268,13 @@ def prepare_input(
 
     images = load_images(img_paths, size=size)
     if img_res is not None:
+
         K_mhmr = get_camera_parameters(img_res, device="cpu") # if use pseudo K
 
     views = []
     if raymaps is None and raymap_mask is None:
         # Only images are provided.
+
         for i in range(len(images)):
             view = {
                 "img": images[i]["img"],
@@ -277,9 +369,354 @@ def prepare_input(
 
     return views
 
+
+def _transform_points_cam_to_world(cam2world, points):
+    if points.numel() == 0:
+        return points.clone()
+    T = cam2world[0] if cam2world.ndim == 3 else cam2world
+    T = T.to(device=points.device, dtype=points.dtype)
+    return points @ T[:3, :3].T + T[:3, 3]
+
+
+def _transform_points_world_to_cam(cam2world, points):
+    if points.numel() == 0:
+        return points.clone()
+    T = cam2world[0] if cam2world.ndim == 3 else cam2world
+    T = torch.linalg.inv(T).to(device=points.device, dtype=points.dtype)
+    return points @ T[:3, :3].T + T[:3, 3]
+
+
+def _normalize_token(token):
+    if token is None or token.numel() == 0:
+        return None
+    token = token.float().cpu()
+    return token / token.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+
+
+def _token_distance(a, b):
+    if a is None or b is None:
+        return None
+    return float(1.0 - torch.clamp((a * b).sum(), -1.0, 1.0))
+
+
+def stabilize_smpl_tracks(
+    smpl_shape,
+    smpl_transl,
+    smpl_id,
+    smpl_loc,
+    smpl_token,
+    cam2world,
+    image_size,
+    reset_mask=None,
+    max_age=5,
+    lost_age=300,
+    track_2d_gate=0.3,
+    track_3d_gate=1.0,
+    track_shape_gate=2.5,
+    track_token_gate=0.85,
+    track_lost_token_gate=0.55,
+    track_token_weight=1.0,
+    debug_frames=None,
+    smooth_transl_alpha=0.35,
+    smooth_shape_alpha=0.02,
+    smooth_max_step=0.8,
+    velocity_ema=0.7,
+    token_ema=0.1,
+    clear_on_reset=False,
+):
+    """Track humans with geometry and token cues, then smooth per-ID SMPL parameters."""
+    height, width = image_size
+    image_diag = float((height * height + width * width) ** 0.5)
+    alpha_t = float(np.clip(smooth_transl_alpha, 0.0, 1.0))
+    alpha_s = float(np.clip(smooth_shape_alpha, 0.0, 1.0))
+    alpha_token = float(np.clip(token_ema, 0.0, 1.0))
+
+    stable_shape = [x.clone() for x in smpl_shape]
+    stable_transl = [x.clone() for x in smpl_transl]
+    stable_ids = []
+
+    if reset_mask is None:
+        reset_mask = torch.zeros(len(smpl_transl), dtype=torch.bool)
+    else:
+        reset_mask = reset_mask.flatten().bool().cpu()
+
+    active_tracks = []
+    lost_tracks = []
+    debug_frames = set(debug_frames or [])
+    next_track_id = 0
+    active_matches = 0
+    lost_reactivations = 0
+    tracks_created = 0
+
+    def retire_stale_active(frame_id):
+        nonlocal active_tracks, lost_tracks
+        kept = []
+        for track in active_tracks:
+            if track["miss_count"] > max_age:
+                track["lost_count"] = 0
+                track["lost_frame"] = frame_id
+                lost_tracks.append(track)
+            else:
+                kept.append(track)
+        active_tracks = kept
+
+    def prune_lost():
+        nonlocal lost_tracks
+        lost_tracks = [t for t in lost_tracks if t.get("lost_count", 0) <= lost_age]
+
+    def update_track(track, f_id, c_idx, world_f, loc_cpu, shape_cpu, token_cpu, transl_f):
+        dt = max(1, f_id - track["last_frame"])
+        pred_world = track["smooth_world"] + track["velocity_world"] * dt
+        delta = world_f[c_idx] - pred_world
+        delta_norm = torch.linalg.norm(delta)
+        max_delta = smooth_max_step * dt
+        if torch.isfinite(delta_norm) and float(delta_norm) > max_delta > 0:
+            measured_world = pred_world + delta / delta_norm.clamp(min=1e-6) * max_delta
+        else:
+            measured_world = world_f[c_idx]
+
+        smooth_world = alpha_t * measured_world + (1.0 - alpha_t) * pred_world
+        raw_velocity = (smooth_world - track["smooth_world"]) / dt
+        track["velocity_world"] = velocity_ema * track["velocity_world"] + (1.0 - velocity_ema) * raw_velocity
+        track["smooth_world"] = smooth_world
+        track["last_world"] = world_f[c_idx]
+        track["last_loc2d"] = loc_cpu[c_idx]
+        track["shape_ema"] = (1.0 - alpha_s) * track["shape_ema"] + alpha_s * shape_cpu[c_idx]
+        if token_cpu is not None and c_idx < token_cpu.shape[0]:
+            curr_token = token_cpu[c_idx]
+            prev_token = track.get("token_ema")
+            track["token_ema"] = curr_token if prev_token is None else _normalize_token(
+                (1.0 - alpha_token) * prev_token + alpha_token * curr_token
+            )
+        track["last_frame"] = f_id
+        track["miss_count"] = 0
+        track["lost_count"] = 0
+
+        smooth_cam = _transform_points_world_to_cam(
+            cam2world[f_id], track["smooth_world"].to(transl_f.dtype).unsqueeze(0)
+        )[0]
+        return smooth_cam
+
+    for f_id, (shape_f, transl_f) in enumerate(zip(smpl_shape, smpl_transl)):
+        if clear_on_reset and f_id > 0 and f_id < len(reset_mask) and bool(reset_mask[f_id]):
+            active_tracks = []
+            lost_tracks = []
+
+        n_humans = int(transl_f.shape[0])
+        debug_this_frame = f_id in debug_frames
+        debug_active_rows = []
+        debug_lost_rows = []
+        if debug_this_frame:
+            print(f"[SMPL track debug] frame={f_id} n_humans={n_humans}")
+            print("  active tracks:", [
+                {
+                    "id": int(t["id"]),
+                    "last_frame": int(t["last_frame"]),
+                    "miss": int(t["miss_count"]),
+                    "has_token": t.get("token_ema") is not None,
+                } for t in active_tracks
+            ])
+            print("  lost tracks:", [
+                {
+                    "id": int(t["id"]),
+                    "last_frame": int(t["last_frame"]),
+                    "lost": int(t.get("lost_count", 0)),
+                    "has_token": t.get("token_ema") is not None,
+                } for t in lost_tracks
+            ])
+        if n_humans == 0:
+            stable_ids.append(torch.empty(0, dtype=torch.long))
+            for track in active_tracks:
+                track["miss_count"] += 1
+            for track in lost_tracks:
+                track["lost_count"] = track.get("lost_count", 0) + 1
+            retire_stale_active(f_id)
+            prune_lost()
+            continue
+
+        loc_f = smpl_loc[f_id] if f_id < len(smpl_loc) else torch.empty(0, 2)
+        has_loc = loc_f.ndim == 2 and loc_f.shape[0] == n_humans
+        if not has_loc:
+            loc_f = torch.zeros(n_humans, 2, dtype=transl_f.dtype, device=transl_f.device)
+
+        token_f = smpl_token[f_id] if smpl_token is not None and f_id < len(smpl_token) else torch.empty(0, 0)
+        has_token = token_f.ndim == 2 and token_f.shape[0] == n_humans and token_f.shape[1] > 0
+        token_cpu = _normalize_token(token_f) if has_token else None
+
+        world_f = _transform_points_cam_to_world(cam2world[f_id], transl_f.float()).cpu()
+        shape_cpu = shape_f.float().cpu()
+        loc_cpu = loc_f.float().cpu()
+        ids_f = torch.full((n_humans,), -1, dtype=torch.long)
+
+        candidate_to_track = {}
+        assigned_tracks = set()
+        assigned_candidates = set()
+        active_costs = []
+
+        for t_idx, track in enumerate(active_tracks):
+            dt = max(1, f_id - track["last_frame"])
+            pred_world = track["smooth_world"] + track["velocity_world"] * dt
+            speed = float(torch.linalg.norm(track["velocity_world"]))
+            world_gate = max(float(track_3d_gate), 3.0 * speed * dt + 0.25)
+
+            for c_idx in range(n_humans):
+                if not torch.isfinite(world_f[c_idx]).all():
+                    continue
+                loc_dist = float(torch.linalg.norm(loc_cpu[c_idx] - track["last_loc2d"])) if has_loc else 0.0
+                world_dist = float(torch.linalg.norm(world_f[c_idx] - pred_world))
+                shape_dist = float(torch.linalg.norm(shape_cpu[c_idx] - track["shape_ema"]))
+                token_dist = _token_distance(track.get("token_ema"), token_cpu[c_idx]) if has_token else None
+
+                reason = "pass"
+                if has_loc and loc_dist > track_2d_gate * image_diag:
+                    reason = "2d_gate"
+                elif world_dist > world_gate:
+                    reason = "3d_gate"
+                elif shape_dist > track_shape_gate:
+                    reason = "shape_gate"
+                elif token_dist is not None and token_dist > track_token_gate:
+                    reason = "token_gate"
+
+                cost = None
+                if reason == "pass":
+                    cost = (
+                        1.0 * (loc_dist / max(image_diag, 1.0))
+                        + 2.0 * (world_dist / max(world_gate, 1e-6))
+                        + 0.5 * (shape_dist / max(track_shape_gate, 1e-6))
+                    )
+                    if token_dist is not None:
+                        cost += track_token_weight * token_dist
+                    active_costs.append((cost, t_idx, c_idx))
+
+                if debug_this_frame:
+                    debug_active_rows.append({
+                        "track_id": int(track["id"]),
+                        "candidate": int(c_idx),
+                        "loc_dist": round(loc_dist, 4),
+                        "world_dist": round(world_dist, 4),
+                        "world_gate": round(world_gate, 4),
+                        "shape_dist": round(shape_dist, 4),
+                        "token_dist": None if token_dist is None else round(float(token_dist), 4),
+                        "reason": reason,
+                        "cost": None if cost is None else round(float(cost), 4),
+                    })
+
+        for _, t_idx, c_idx in sorted(active_costs, key=lambda x: x[0]):
+            if t_idx in assigned_tracks or c_idx in assigned_candidates:
+                continue
+            assigned_tracks.add(t_idx)
+            assigned_candidates.add(c_idx)
+            candidate_to_track[c_idx] = active_tracks[t_idx]
+
+        unmatched_candidates = [i for i in range(n_humans) if i not in assigned_candidates]
+        lost_candidate_to_track = {}
+        lost_used = set()
+        lost_costs = []
+        if has_token:
+            for l_idx, track in enumerate(lost_tracks):
+                for c_idx in unmatched_candidates:
+                    token_dist = _token_distance(track.get("token_ema"), token_cpu[c_idx])
+                    shape_dist = float(torch.linalg.norm(shape_cpu[c_idx] - track["shape_ema"]))
+                    world_dist = float(torch.linalg.norm(world_f[c_idx] - track["last_world"]))
+                    reason = "pass"
+                    if token_dist is None or token_dist > track_lost_token_gate:
+                        reason = "lost_token_gate"
+                    elif shape_dist > track_shape_gate:
+                        reason = "lost_shape_gate"
+
+                    cost = None
+                    if reason == "pass":
+                        weak_world = min(world_dist / max(track_3d_gate * 4.0, 1e-6), 1.0)
+                        cost = 2.0 * token_dist + 0.5 * (shape_dist / max(track_shape_gate, 1e-6)) + 0.25 * weak_world
+                        lost_costs.append((cost, l_idx, c_idx))
+
+                    if debug_this_frame:
+                        debug_lost_rows.append({
+                            "track_id": int(track["id"]),
+                            "candidate": int(c_idx),
+                            "world_dist": round(world_dist, 4),
+                            "shape_dist": round(shape_dist, 4),
+                            "token_dist": None if token_dist is None else round(float(token_dist), 4),
+                            "reason": reason,
+                            "cost": None if cost is None else round(float(cost), 4),
+                        })
+
+            for _, l_idx, c_idx in sorted(lost_costs, key=lambda x: x[0]):
+                if l_idx in lost_used or c_idx in assigned_candidates:
+                    continue
+                lost_used.add(l_idx)
+                assigned_candidates.add(c_idx)
+                lost_candidate_to_track[c_idx] = lost_tracks[l_idx]
+
+        if lost_used:
+            lost_tracks = [t for i, t in enumerate(lost_tracks) if i not in lost_used]
+
+        for c_idx in range(n_humans):
+            if c_idx in candidate_to_track:
+                track = candidate_to_track[c_idx]
+                active_matches += 1
+            elif c_idx in lost_candidate_to_track:
+                track = lost_candidate_to_track[c_idx]
+                active_tracks.append(track)
+                lost_reactivations += 1
+            else:
+                track = {
+                    "id": next_track_id,
+                    "last_frame": f_id,
+                    "last_loc2d": loc_cpu[c_idx],
+                    "last_world": world_f[c_idx],
+                    "smooth_world": world_f[c_idx],
+                    "velocity_world": torch.zeros_like(world_f[c_idx]),
+                    "shape_ema": shape_cpu[c_idx].clone(),
+                    "token_ema": token_cpu[c_idx].clone() if has_token else None,
+                    "miss_count": 0,
+                    "lost_count": 0,
+                }
+                active_tracks.append(track)
+                next_track_id += 1
+                tracks_created += 1
+
+            ids_f[c_idx] = int(track["id"])
+            smooth_cam = update_track(track, f_id, c_idx, world_f, loc_cpu, shape_cpu, token_cpu, transl_f)
+            stable_shape[f_id][c_idx] = track["shape_ema"].to(stable_shape[f_id].dtype)
+            stable_transl[f_id][c_idx] = smooth_cam.to(stable_transl[f_id].dtype)
+
+        matched_active_ids = {id(t) for t in candidate_to_track.values()} | {
+            id(t) for t in lost_candidate_to_track.values()
+        }
+        for track in active_tracks:
+            if id(track) not in matched_active_ids and track["last_frame"] != f_id:
+                track["miss_count"] += 1
+        for track in lost_tracks:
+            track["lost_count"] = track.get("lost_count", 0) + 1
+        retire_stale_active(f_id)
+        prune_lost()
+        if debug_this_frame:
+            print("  active candidates:")
+            for row in debug_active_rows:
+                print("   ", row)
+            print("  lost candidates:")
+            for row in debug_lost_rows:
+                print("   ", row)
+            print("  final ids:", ids_f.tolist())
+        stable_ids.append(ids_f)
+
+    stats = {
+        "active_matches": active_matches,
+        "lost_reactivations": lost_reactivations,
+        "tracks_created": tracks_created,
+    }
+    return stable_shape, stable_transl, stable_ids, stats
+
+
 def prepare_output(
-        outputs, outdir, revisit=1, use_pose=True, 
-        save=False, render=False, render_video=False, img_res=None, subsample=1):
+        outputs, outdir, revisit=1, use_pose=True,
+        save=False, render=False, render_video=False, img_res=None, subsample=1,
+        stabilize_humans=True, track_max_age=300, track_2d_gate=0.25,
+        track_3d_gate=3, track_shape_gate=3.0, track_lost_age=180,
+        track_token_gate=0.85, track_lost_token_gate=0.55, track_token_weight=1.0,
+        track_debug_frames="",
+        smooth_transl_alpha=0.35, smooth_shape_alpha=0.02, smooth_max_step=0.8):
     """
     Process inference outputs to generate point clouds and camera parameters for visualization.
 
@@ -297,6 +734,26 @@ def prepare_output(
     from src.dust3r.utils import SMPL_Layer, vis_heatmap, render_meshes
     from src.dust3r.utils.image import unpad_image
     from viser_utils import get_color
+
+    def draw_bboxes(image, boxes, ids=None, thickness=2):
+        image = image.copy()
+        if boxes is None or len(boxes) == 0:
+            return image
+        H, W = image.shape[:2]
+        boxes = boxes.detach().cpu().numpy() if torch.is_tensor(boxes) else np.asarray(boxes)
+        ids = ids.detach().cpu().numpy() if torch.is_tensor(ids) else ids
+        for k, box in enumerate(boxes):
+            if box.shape[0] < 4 or np.any(box < 0):
+                continue
+            x1, y1, x2, y2 = np.rint(box[:4]).astype(np.int32)
+            x1, x2 = np.clip([x1, x2], 0, W - 1)
+            y1, y2 = np.clip([y1, y2], 0, H - 1)
+            if x2 <= x1 or y2 <= y1:
+                continue
+            color_id = int(ids[k]) if ids is not None and k < len(ids) else k
+            color = tuple(int(c) for c in get_color(color_id))
+            cv2.rectangle(image, (x1, y1), (x2, y2), color, thickness)
+        return image
 
     # Only keep the outputs corresponding to one full pass.
     valid_length = len(outputs["pred"]) // revisit
@@ -393,11 +850,50 @@ def prepare_output(
         "smpl_expression", [None])[0] for output in outputs["pred"]]
     smpl_id = [output.get(
         "smpl_id", torch.empty(1,0))[0] for output in outputs["pred"]]
+    reid_bbox = [output.get(
+        "reid_bbox", torch.empty(1,0,4))[0] for output in outputs["pred"]]
+    smpl_loc = [output.get(
+        "smpl_loc", torch.empty(1,0,2))[0] for output in outputs["pred"]]
+    smpl_token = [output.get(
+        "smpl_token", torch.empty(1,0,0))[0] for output in outputs["pred"]]
     # smpl_loc = [output.get(
     #     "smpl_loc", torch.empty(1,0,2))[0] for output in outputs["pred"]]
     # K_mhmr = [output.get(
     #     "K_mhmr", torch.empty(1,0,3))[0] for output in outputs["views"]]
-        
+
+    if stabilize_humans:
+        debug_frames = {
+            int(x) for x in str(track_debug_frames).replace(" ", "").split(",") if x
+        }
+        smpl_shape, smpl_transl, smpl_id, stab_stats = stabilize_smpl_tracks(
+            smpl_shape,
+            smpl_transl,
+            smpl_id,
+            smpl_loc,
+            smpl_token,
+            cam2world_tosave,
+            image_size=(H, W),
+            reset_mask=reset_mask,
+            max_age=track_max_age,
+            lost_age=track_lost_age,
+            track_2d_gate=track_2d_gate,
+            track_3d_gate=track_3d_gate,
+            track_shape_gate=track_shape_gate,
+            track_token_gate=track_token_gate,
+            track_lost_token_gate=track_lost_token_gate,
+            track_token_weight=track_token_weight,
+            debug_frames=debug_frames,
+            smooth_transl_alpha=smooth_transl_alpha,
+            smooth_shape_alpha=smooth_shape_alpha,
+            smooth_max_step=smooth_max_step,
+        )
+        print(
+            "SMPL stabilization: "
+            f"created {stab_stats['tracks_created']} tracks, "
+            f"active matches {stab_stats['active_matches']}, "
+            f"lost reactivations {stab_stats['lost_reactivations']}."
+        )
+
     if render or save:
         smpl_scores = [
             output.get("smpl_scores", torch.zeros(1, H, W, 1))[...,0] for output in outputs["pred"]]
@@ -414,10 +910,10 @@ def prepare_output(
         msks = [torch.zeros(1, H, W) for _ in range(B)]
 
     # SMPL layer
-    smpl_layer = SMPL_Layer(type='smplx', 
-                            gender='neutral', 
-                            num_betas=smpl_shape[0].shape[-1], 
-                            kid=False, 
+    smpl_layer = SMPL_Layer(type='smplx',
+                            gender='neutral',
+                            num_betas=smpl_shape[0].shape[-1],
+                            kid=False,
                             person_center='head')
     smpl_faces = smpl_layer.bm_x.faces
 
@@ -432,17 +928,17 @@ def prepare_output(
     all_verts = []
     for f_id in range(B):
         n_humans_i = smpl_shape[f_id].shape[0]
-        
+
         if n_humans_i > 0:
             with torch.no_grad():
                 smpl_out = smpl_layer(
-                    smpl_rotvec[f_id], 
-                    smpl_shape[f_id], 
-                    smpl_transl[f_id], 
-                    None, None, 
-                    K=intrinsics_tosave[f_id].expand(n_humans_i, -1 , -1), 
+                    smpl_rotvec[f_id],
+                    smpl_shape[f_id],
+                    smpl_transl[f_id],
+                    None, None,
+                    K=intrinsics_tosave[f_id].expand(n_humans_i, -1 , -1),
                     expression=smpl_expression[f_id])
-        
+
         depth = depths_tosave[f_id].numpy()
         conf = conf_self_tosave[f_id].numpy()
         color = colors_tosave[f_id].numpy()
@@ -462,23 +958,25 @@ def prepare_output(
         if render:
             hm = vis_heatmap(colors_tosave[f_id], smpl_scores[f_id]).numpy()
             img_array_np = (color * 255).astype(np.uint8)
+            img_bbox_np = draw_bboxes(img_array_np, reid_bbox[f_id], smpl_id[f_id])
             smpl_rend = render_meshes(img_array_np.copy(), pr_verts, pr_faces,
-                                        {'focal': intrins[[0,1],[0,1]], 
+                                        {'focal': intrins[[0,1],[0,1]],
                                         'princpt': intrins[[0,1],[-1,-1]]},
                                         color=[get_color(i)/255 for i in smpl_id[f_id]])
             if has_mask:
                 msk_array_np = vis_heatmap(colors_tosave[f_id], msks[f_id][0]).numpy()
+                msk_bbox_np = draw_bboxes((msk_array_np * 255).astype(np.uint8), reid_bbox[f_id], smpl_id[f_id])
                 color_smpl = np.concatenate([
-                    img_array_np, 
-                    (msk_array_np * 255).astype(np.uint8), 
-                    (hm * 255).astype(np.uint8), 
+                    img_bbox_np,
+                    msk_bbox_np,
+                    (hm * 255).astype(np.uint8),
                     smpl_rend], 1)
             else:
                 color_smpl = np.concatenate([
-                    img_array_np, 
-                    (hm * 255).astype(np.uint8), 
+                    img_bbox_np,
+                    (hm * 255).astype(np.uint8),
                     smpl_rend], 1)
-        
+
         if save:
             np.save(os.path.join(outdir, "depth", f"{f_id:06d}.npy"), depth)
             np.save(os.path.join(outdir, "conf", f"{f_id:06d}.npy"), conf)
@@ -498,6 +996,8 @@ def prepare_output(
                 shape=smpl_shape[f_id].numpy(),
                 rotvec=smpl_rotvec[f_id].numpy(),
                 transl=smpl_transl[f_id].numpy(),
+                smpl_id=smpl_id[f_id].numpy(),
+                reid_bbox=reid_bbox[f_id].numpy(),
                 expression=smpl_expression[f_id].numpy() if smpl_expression[f_id] is not None else None
             )
 
@@ -518,20 +1018,59 @@ def prepare_output(
                 f'-vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" '
                 f'-vcodec h264 -preset fast -profile:v baseline -pix_fmt yuv420p '
                 f'-movflags +faststart -b:v 5000k "{video_path}"')
-    
+
     return (
         pts3ds_other,
-        colors, 
-        conf_other, 
-        cam_dict, 
-        all_verts, 
+        colors,
+        conf_other,
+        cam_dict,
+        all_verts,
         smpl_faces,
         smpl_id,
         msks
     )
 
-def parse_seq_path(p):
+
+def parse_seq_path(p, start_time=None, end_time=None):
+    def parse_time_to_seconds(time_text):
+        if time_text is None:
+            return None
+        time_text = str(time_text).strip()
+        if not time_text:
+            return None
+
+        if ":" not in time_text:
+            seconds = float(time_text)
+            if seconds < 0:
+                raise ValueError(f"Time must be non-negative, got: {time_text}")
+            return seconds
+
+        parts = time_text.split(":")
+        if len(parts) not in (2, 3):
+            raise ValueError(
+                f"Invalid time format: {time_text}. Use seconds or HH:MM:SS(.sss)."
+            )
+
+        nums = [float(x) for x in parts]
+        if any(x < 0 for x in nums):
+            raise ValueError(f"Time must be non-negative, got: {time_text}")
+
+        if len(nums) == 2:
+            hours = 0.0
+            minutes, seconds = nums
+        else:
+            hours, minutes, seconds = nums
+
+        if minutes >= 60 or seconds >= 60:
+            raise ValueError(
+                f"Invalid time format: {time_text}. Minutes/seconds must be < 60."
+            )
+        return hours * 3600.0 + minutes * 60.0 + seconds
+
     if os.path.isdir(p):
+
+        if start_time is not None or end_time is not None:
+            print(" - Warning: --start_time/--end_time are ignored when --seq_path is an image directory.")
         img_paths = sorted(glob.glob(f"{p}/*"))
         tmpdirname = None
     else:
@@ -543,15 +1082,33 @@ def parse_seq_path(p):
         if video_fps == 0:
             cap.release()
             raise ValueError(f"Error: Video FPS is 0 for {p}")
-        frame_interval = 1
-        frame_indices = list(range(0, total_frames, frame_interval))
+        video_duration = total_frames / video_fps
+        start_sec = parse_time_to_seconds(start_time) if start_time is not None else 0.0
+        end_sec = parse_time_to_seconds(end_time) if end_time is not None else video_duration
+
+        start_sec = max(0.0, start_sec)
+        end_sec = min(video_duration, end_sec)
+        if end_sec <= start_sec:
+            cap.release()
+            raise ValueError(
+                f"Invalid time range: start_time={start_time}, end_time={end_time}, "
+                f"video_duration={video_duration:.3f}s"
+            )
+
+        start_frame = int(np.floor(start_sec * video_fps))
+        end_frame = int(np.ceil(end_sec * video_fps))
+        start_frame = max(0, min(start_frame, total_frames - 1))
+        end_frame = max(start_frame + 1, min(end_frame, total_frames))
+
         print(
-            f" - Video FPS: {video_fps}, Frame Interval: {frame_interval}, Total Frames to Read: {len(frame_indices)}"
+            " - Video FPS: "
+            f"{video_fps}, Time Range: [{start_sec:.3f}, {end_sec:.3f}) sec, "
+            f"Frame Range: [{start_frame}, {end_frame}), Total Frames to Read: {end_frame - start_frame}"
         )
         img_paths = []
         tmpdirname = tempfile.mkdtemp()
-        for i in frame_indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        for i in range(start_frame, end_frame):
             ret, frame = cap.read()
             if not ret:
                 break
@@ -560,6 +1117,44 @@ def parse_seq_path(p):
             img_paths.append(frame_path)
         cap.release()
     return img_paths, tmpdirname
+
+
+def load_source_video_frames(img_paths, max_width=640):
+    frames = []
+    for path in img_paths:
+        frame = cv2.imread(path, cv2.IMREAD_COLOR)
+        if frame is None:
+            continue
+        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        height, width = frame.shape[:2]
+        if max_width is not None and width > max_width:
+            scale = max_width / float(width)
+            frame = cv2.resize(
+                frame,
+                (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        frames.append(frame)
+    return frames
+
+
+def select_source_frames_for_views(source_frames, views, target_length):
+    if len(source_frames) == 0:
+        return None
+
+    selected = []
+    for fallback_idx, view in enumerate(views):
+        source_idx = view.get("idx", fallback_idx)
+        if torch.is_tensor(source_idx):
+            source_idx = int(source_idx.item())
+        else:
+            source_idx = int(source_idx)
+        source_idx = max(0, min(source_idx, len(source_frames) - 1))
+        selected.append(source_frames[source_idx])
+
+    if len(selected) != target_length:
+        selected = source_frames[:target_length]
+    return selected
 
 
 def run_inference(args):
@@ -584,11 +1179,11 @@ def run_inference(args):
     from viser_utils import SceneHumanViewer
 
     # Prepare image file paths.
-    img_paths, tmpdirname = parse_seq_path(args.seq_path)
+    img_paths, tmpdirname = parse_seq_path(args.seq_path, args.start_time, args.end_time)
     if not img_paths:
         print(f"No images found in {args.seq_path}. Please verify the path.")
         return
-    
+
     if args.max_frames is not None:
         img_paths = img_paths[:args.max_frames]
     img_paths = img_paths[::args.subsample]
@@ -614,6 +1209,8 @@ def run_inference(args):
         reset_interval=args.reset_interval
     )
 
+    source_video_frames = load_source_video_frames(img_paths)
+
     if tmpdirname is not None:
         shutil.rmtree(tmpdirname)
 
@@ -622,6 +1219,7 @@ def run_inference(args):
     start_time = time.time()
     outputs, _ = inference_recurrent_lighter(
         views, model, device, use_ttt3r=args.use_ttt3r)
+
     total_time = time.time() - start_time
     per_frame_time = total_time / len(views)
     print(
@@ -631,17 +1229,22 @@ def run_inference(args):
     # Process outputs for visualization.
     print("Preparing output for visualization...")
     (
-        pts3ds_other, 
-        colors, 
-        conf, 
-        cam_dict, 
-        all_smpl_verts, 
+        pts3ds_other,
+        colors,
+        conf,
+        cam_dict,
+        all_smpl_verts,
         smpl_faces,
         smpl_id,
         msks,
         ) = prepare_output(
-        outputs, args.output_dir, 1, True, 
-        args.save, args.render, args.render_video, img_res, args.subsample
+        outputs, args.output_dir, 1, True,
+        args.save, args.render, args.render_video, img_res, args.subsample,
+        args.stabilize_humans, args.track_max_age, args.track_2d_gate,
+        args.track_3d_gate, args.track_shape_gate, args.track_lost_age,
+        args.track_token_gate, args.track_lost_token_gate, args.track_token_weight,
+        args.track_debug_frames,
+        args.smooth_transl_alpha, args.smooth_shape_alpha, args.smooth_max_step
     )
 
     # Convert tensors to numpy arrays for visualization.
@@ -651,6 +1254,9 @@ def run_inference(args):
     conf_to_vis = [c.cpu().numpy() for c in conf]
     edge_colors = [None] * len(pts3ds_to_vis)
     verts_to_vis = [p.cpu().numpy() for p in all_smpl_verts]
+    source_frames_to_vis = select_source_frames_for_views(
+        source_video_frames, outputs["views"], len(pts3ds_to_vis)
+    )
 
     # Create and run the point cloud viewer.
     print("Launching Human3R viewer...")
@@ -669,10 +1275,12 @@ def run_inference(args):
         vis_threshold=args.vis_threshold,
         msk_threshold=args.msk_threshold,
         mask_morph=args.mask_morph,
-        size = args.size,
+        size=args.size,
         downsample_factor=args.downsample_factor,
         smpl_downsample_factor=args.smpl_downsample,
-        camera_downsample_factor=args.camera_downsample
+        camera_downsample_factor=args.camera_downsample,
+        export_dir=args.output_dir,
+        source_img_list=source_frames_to_vis,
     )
     viewer.run()
 

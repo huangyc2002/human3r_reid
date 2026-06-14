@@ -4,12 +4,28 @@
 
 import torch
 from torch import nn
+from pathlib import Path
 
 class Dinov2Backbone(nn.Module):
     def __init__(self, name='dinov2_vitb14', pretrained=False, *args, **kwargs):
         super().__init__()
         self.name = name
-        self.encoder = torch.hub.load('facebookresearch/dinov2', self.name, pretrained=pretrained)
+        local_repo = Path(torch.hub.get_dir()) / "facebookresearch_dinov2_main"
+        if local_repo.is_dir():
+            self.encoder = torch.hub.load(
+                str(local_repo),
+                self.name,
+                pretrained=pretrained,
+                source="local",
+                skip_validation=True,
+            )
+        else:
+            self.encoder = torch.hub.load(
+                "facebookresearch/dinov2",
+                self.name,
+                pretrained=pretrained,
+                skip_validation=True,
+            )
         self.patch_size = self.encoder.patch_size
         self.embed_dim = self.encoder.embed_dim
 
@@ -24,4 +40,3 @@ class Dinov2Backbone(nn.Module):
         assert len(x.shape) == 4
         y = self.encoder.get_intermediate_layers(x)[0] # ViT-L+896x896: [bs,4096,1024] - [bs,nb_patches,emb]
         return y
-

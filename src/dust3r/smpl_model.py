@@ -21,6 +21,7 @@ src_dir = os.path.dirname(current_dir)
 SMPLX_DIR = os.path.join(src_dir, 'models')
 MEAN_PARAMS = os.path.join(src_dir, 'models', 'smpl_mean_params.npz')
 SMPLX2SMPL = os.path.join(src_dir, 'models', 'smplx', 'smplx2smpl.pkl')
+THREEDPW_DATASETS = ['3dpw', '3dpw-oc', '3dpw-pc']
 
 class SMPLModel(object):
     def __init__(self, device, model_args={}, eval_args={}):
@@ -55,7 +56,7 @@ class SMPLModel(object):
         
     def _setup_dataset_config(self, dataset):
         self.j_smpl = self.smpl[0].J_regressor[:24]
-        if dataset in ['3dpw']:
+        if dataset in THREEDPW_DATASETS:
             h36m_to_14 = [6, 5, 4, 1, 2, 3, 16, 15, 14, 11, 12, 13, 8, 10, 0, 7, 9][:14]
             self.j_h36m = torch.Tensor(np.load('src/models/smpl/J_regressor_h36m.npy'))
             self.j_regressor = self.j_h36m[h36m_to_14]
@@ -88,7 +89,7 @@ class SMPLModel(object):
             )
             verts = out.vertices.reshape(nhv, -1, 3)
 
-        elif dataset in ['3dpw']:
+        elif dataset in THREEDPW_DATASETS:
             smpl_params = {
                 'global_orient': smpl_dict['smpl_root_pose'][smpl_mask].reshape(-1,3),
                 'body_pose': smpl_dict['smpl_body_pose'][smpl_mask].reshape(-1,23*3),

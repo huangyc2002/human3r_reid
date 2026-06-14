@@ -2,7 +2,6 @@ import os
 os.environ['PYOPENGL_PLATFORM'] = 'egl'
 
 import torch
-from gsplat import rasterization
 from dust3r.utils.geometry import inv, geotrf
 from dust3r.utils.image import unpad_image
 import numpy as np
@@ -21,6 +20,15 @@ def render(
     scale: float = 0.002,
     opacity: float = 0.95,
 ):
+    try:
+        from gsplat import rasterization
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "gsplat is required only for render()/render-depth functionality. "
+            "Install it with: pip install "
+            "git+https://github.com/nerfstudio-project/gsplat.git@"
+            "0b4dddf04cb687367602c01196913cde6a743d70"
+        ) from exc
 
     device = pts3d.device
     batch_size = len(intrinsics)

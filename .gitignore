@@ -60,5 +60,6 @@ command
 
 *.pt
 *.pkl
+*.pth.tar
 *.npy
 *.npz

@@ -194,6 +194,9 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
     mhmr_img_res = getattr(model, "mhmr_img_res", None)
     subsample = metadata.get("subsample", 1)
     is_global = metadata["is_global"](metadata.get("split", ""))
+    use_dpmesh_metrics = metadata.get("dpmesh_metrics", False)
+    dpmesh_h36m_regressor = None
+    smpl_root_regressor = None
     pelvis_idx = smpl_model.pelvis_idx
 
     seq_list, seq_to_images, annots = get_seq_list(metadata, img_path)
@@ -204,6 +207,9 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
     distributed_state = PartialState()
     model.to(distributed_state.device)
     device = distributed_state.device
+    if use_dpmesh_metrics:
+        dpmesh_h36m_regressor = load_dpmesh_h36m_regressor(device)
+        smpl_root_regressor = smpl_model.j_smpl[0].to(device)
 
     with distributed_state.split_between_processes(seq_list) as seqs:
         if len(seq_list) < distributed_state.num_processes:
@@ -257,6 +263,12 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
 
                         for k, v in camcoord_metrics.items():
                             metrics[k].append(v)
+
+                        if use_dpmesh_metrics:
+                            dpmesh_metrics = eval_dpmesh_camcoord(
+                                camcoord_batch, dpmesh_h36m_regressor, smpl_root_regressor)
+                            for k, v in dpmesh_metrics.items():
+                                metrics[k].append(v)
 
                         if is_global:
                             expand = lambda x: x.expand(len(bestMatch), -1, -1)
@@ -346,6 +358,10 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
 
     results = process_directory(save_dir)
     summary = calculate_averages(results)
+    dpmesh_summary = None
+    if use_dpmesh_metrics:
+        dpmesh_results = process_dpmesh_directory(save_dir)
+        dpmesh_summary = calculate_dpmesh_averages(dpmesh_results)
 
     if distributed_state.is_main_process:
         with open(f"{save_dir}/_error_log.txt", "a") as f:
@@ -356,6 +372,8 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
                     f.write(f_sub.read())
 
             log = get_summary_log(summary)
+            if dpmesh_summary is not None:
+                log += get_dpmesh_summary_log(dpmesh_summary)
             f.write(log) 
     
         print(log.strip())

@@ -1,5 +1,9 @@
 import torch
 import os
+import shutil
+import subprocess
+import tempfile
+from datetime import datetime
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -355,6 +359,8 @@ class SceneHumanViewer:
         downsample_factor=10,
         smpl_downsample_factor=1,
         camera_downsample_factor=1,
+        export_dir=None,
+        source_img_list=None,
     ):
         self.size=size
         self.server = viser.ViserServer(port=port)
@@ -367,6 +373,7 @@ class SceneHumanViewer:
         self.mask_morph = mask_morph
         self.show_background = True
         self.show_foreground = False
+        self.export_dir = export_dir or os.path.join(os.getcwd(), "viser_exports")
         self.tt = lambda x: torch.from_numpy(x).float().to(device)
         self.pcs, self.all_steps = self.read_data(
             pc_list, color_list, conf_list, msk_list, 
@@ -385,7 +392,10 @@ class SceneHumanViewer:
         self.on_replay = False
         self.vis_pts_list = []
         self.traj_list = []
-        self.orig_img_list = [x[0] for x in color_list]
+        self.orig_img_list = (
+            list(source_img_list) if source_img_list is not None
+            else [x[0] for x in color_list]
+        )
         self.via_points = []
         self._updating_point_clouds = False
         
@@ -413,21 +423,26 @@ class SceneHumanViewer:
         self.is_render = False
         self.fourd = False
         self.hybrid_mode = False
+        self._playback_dirty = True
+        self._reset_playback_cache()
 
         @button3.on_click
         def _(event: viser.GuiEvent) -> None:
             self.fourd = True
             self.hybrid_mode = False
+            self._mark_playback_dirty()
 
         @button4.on_click
         def _(event: viser.GuiEvent) -> None:
             self.fourd = False
             self.hybrid_mode = False
+            self._mark_playback_dirty()
 
         @button5.on_click
         def _(event: viser.GuiEvent) -> None:
             self.fourd = False
             self.hybrid_mode = True
+            self._mark_playback_dirty()
 
         self.gui_show_background = self.server.add_gui_checkbox(
             "Show Background", True)
@@ -451,7 +466,7 @@ class SceneHumanViewer:
         def _(_) -> None:
             # Update SMPL visibility considering downsampling factor
             if hasattr(self, 'mesh_handles') and hasattr(self, 'frame_nodes'):
-                self._update_smpl_visibility()
+                self._mark_playback_dirty()
 
         self.focal_slider = self.server.add_gui_slider(
             "Focal Length",
@@ -516,6 +531,72 @@ class SceneHumanViewer:
             step=1,
             initial_value=camera_downsample_factor,
         )
+
+        with self.server.add_gui_folder("Export"):
+            self.export_fps_slider = self.server.add_gui_slider(
+                "Export FPS",
+                min=1,
+                max=60,
+                step=1,
+                initial_value=20,
+            )
+            self.export_width_slider = self.server.add_gui_slider(
+                "Export Width",
+                min=320,
+                max=3840,
+                step=16,
+                initial_value=1280,
+            )
+            self.export_height_slider = self.server.add_gui_slider(
+                "Export Height",
+                min=240,
+                max=2160,
+                step=16,
+                initial_value=720,
+            )
+            self.export_source_overlay_checkbox = self.server.add_gui_checkbox(
+                "Source Overlay", True
+            )
+            self.export_source_overlay_width_slider = self.server.add_gui_slider(
+                "Source Overlay Width",
+                min=0.10,
+                max=0.50,
+                step=0.01,
+                initial_value=0.24,
+            )
+            self.export_source_overlay_margin_slider = self.server.add_gui_slider(
+                "Source Overlay Margin",
+                min=0,
+                max=160,
+                step=1,
+                initial_value=24,
+            )
+            self.export_hybrid_button = self.server.add_gui_button(
+                "Export Hybrid MP4"
+            )
+
+        @self.export_hybrid_button.on_click
+        def _(event: viser.GuiEvent) -> None:
+            if event.client is None:
+                print("Export requires an active browser client.")
+                return
+            self._export_hybrid_video(event.client)
+
+        self.source_video_handle = None
+        self._last_source_video_step = None
+        self._source_video_warning_printed = False
+
+        with self.server.add_gui_folder("Source Video"):
+            self.show_source_video_checkbox = self.server.add_gui_checkbox(
+                "Show Source Video", False
+            )
+            if len(self.orig_img_list) > 0:
+                self._create_source_video_handle(0)
+
+        @self.show_source_video_checkbox.on_update
+        def _(_) -> None:
+            current_step = getattr(self, "current_step_index", 0)
+            self._update_source_video(current_step, force=True)
         
         @self.camera_downsample_slider.on_update
         def _(_) -> None:
@@ -725,20 +806,14 @@ class SceneHumanViewer:
             self.show_gt_smpl = self.show_gt_smpl_checkbox.value
             
             if self.show_gt_smpl and self.gt_smpl_verts is not None:
-                # if GT SMPL display is enabled, ensure all GT meshes are visible
-                for handle in self.gt_mesh_handles:
-                    handle.visible = True
-                    
                 # check if any GT meshes are missing
                 if hasattr(self, 'frame_nodes') and len(self.gt_mesh_handles) < len(self.frame_nodes):
                     for i in range(len(self.gt_mesh_handles), len(self.frame_nodes)):
                         if i < len(self.all_steps):
                             step = self.all_steps[i]
                             self.add_gt_smpl(step)
-            else:
-                # if GT SMPL display is disabled, hide all GT meshes
-                for handle in self.gt_mesh_handles:
-                    handle.visible = False
+            self._reset_playback_cache()
+            self._mark_playback_dirty()
 
         @self.vis_threshold_slider.on_update
         def _(_) -> None:
@@ -758,9 +833,400 @@ class SceneHumanViewer:
         def _(_) -> None:
             # when SMPL downsampling factor changes, update SMPL visibility
             if hasattr(self, 'mesh_handles') and hasattr(self, 'frame_nodes'):
-                self._update_smpl_visibility()
+                self._mark_playback_dirty()
 
         self.server.on_client_connect(self._connect_client)
+
+    def _reset_playback_cache(self):
+        self._visible_frame_indices = None
+        self._visible_mesh_indices = None
+        self._visible_gt_mesh_indices = None
+        self._last_playback_signature = None
+
+    def _mark_playback_dirty(self):
+        self._playback_dirty = True
+        self._last_playback_signature = None
+
+    def _source_frame_for_step(self, current_step):
+        if len(self.orig_img_list) == 0:
+            return np.zeros((1, 1, 3), dtype=np.uint8)
+        frame_idx = int(current_step) % len(self.orig_img_list)
+        frame = np.asarray(self.orig_img_list[frame_idx])
+        if frame.ndim == 4:
+            frame = frame[0]
+        if frame.ndim == 2:
+            frame = np.repeat(frame[..., None], 3, axis=2)
+        if frame.ndim == 3 and frame.shape[2] > 3:
+            frame = frame[:, :, :3]
+        return self._normalize_render_frame(frame)
+
+    def _source_video_label(self, current_step):
+        frame_idx = int(current_step) % max(1, len(self.orig_img_list))
+        return f"Original Frame {frame_idx + 1}/{max(1, len(self.orig_img_list))}"
+
+    def _create_source_video_handle(self, current_step):
+        if len(self.orig_img_list) == 0:
+            return False
+        visible = True
+        if hasattr(self, "show_source_video_checkbox"):
+            visible = bool(self.show_source_video_checkbox.value)
+        try:
+            self.source_video_handle = self.server.gui.add_image(
+                self._source_frame_for_step(current_step),
+                label=self._source_video_label(current_step),
+                format="jpeg",
+                jpeg_quality=85,
+                visible=visible,
+            )
+            self._last_source_video_step = int(current_step) % len(self.orig_img_list)
+            return True
+        except Exception as exc:
+            if not self._source_video_warning_printed:
+                print(f"Source video preview is unavailable in this viser session: {exc}")
+                self._source_video_warning_printed = True
+            return False
+
+    def _update_source_video(self, current_step, force=False):
+        if len(self.orig_img_list) == 0:
+            return False
+
+        show_source = True
+        if hasattr(self, "show_source_video_checkbox"):
+            show_source = bool(self.show_source_video_checkbox.value)
+
+        if self.source_video_handle is None:
+            if not show_source:
+                return False
+            return self._create_source_video_handle(current_step)
+
+        changed = False
+        if getattr(self.source_video_handle, "visible", None) != show_source:
+            self.source_video_handle.visible = show_source
+            changed = True
+        if not show_source:
+            return changed
+
+        frame_idx = int(current_step) % len(self.orig_img_list)
+        if force or self._last_source_video_step != frame_idx:
+            try:
+                self.source_video_handle.image = self._source_frame_for_step(frame_idx)
+                self.source_video_handle.label = self._source_video_label(frame_idx)
+                self._last_source_video_step = frame_idx
+                changed = True
+            except Exception as exc:
+                if not self._source_video_warning_printed:
+                    print(f"Source video preview update failed: {exc}")
+                    self._source_video_warning_printed = True
+        return changed
+
+    def _sync_visibility_set(self, handles, cache_attr, desired_indices):
+        desired_indices = {
+            int(idx) for idx in desired_indices if 0 <= int(idx) < len(handles)
+        }
+        previous_indices = getattr(self, cache_attr, None)
+        if previous_indices is None:
+            indices_to_update = range(len(handles))
+        else:
+            indices_to_update = previous_indices.symmetric_difference(desired_indices)
+
+        changed = False
+        for idx in indices_to_update:
+            if 0 <= idx < len(handles):
+                handles[idx].visible = idx in desired_indices
+                changed = True
+        setattr(self, cache_attr, desired_indices)
+        return changed
+
+    def _desired_frame_indices(self, current_step):
+        if self.fourd:
+            return {current_step}
+        return set(range(self.num_frames))
+
+    def _desired_mesh_indices(self, handles, step_mapping, current_step_id, show_mesh):
+        if not show_mesh:
+            return set()
+
+        downsample_factor = max(1, int(self.smpl_downsample_slider.value))
+        desired = set()
+        for mesh_idx, _handle in enumerate(handles):
+            if mesh_idx >= len(step_mapping):
+                continue
+            step = step_mapping[mesh_idx]
+            step_index = self.step_to_index.get(step, 0)
+            if step_index % downsample_factor != 0:
+                continue
+            if self.hybrid_mode and step != current_step_id:
+                continue
+            desired.add(mesh_idx)
+        return desired
+
+    def _playback_signature(self):
+        return (
+            bool(self.fourd),
+            bool(self.hybrid_mode),
+            bool(self.gui_show_smpl.value),
+            bool(self.show_gt_smpl),
+            int(self.smpl_downsample_slider.value),
+            len(getattr(self, "frame_nodes", [])),
+            len(getattr(self, "mesh_handles", [])),
+            len(getattr(self, "gt_mesh_handles", [])),
+        )
+
+    def _apply_hybrid_export_preset(self):
+        self.fourd = False
+        self.hybrid_mode = True
+
+        self.gui_show_background.value = True
+        self.show_background = True
+        self.gui_show_foreground.value = False
+        self.show_foreground = False
+        self.gui_show_smpl.value = True
+
+        self.focal_slider.value = 533
+        self.psize_slider.value = 0.005
+        self.camsize_slider.value = 0.1
+        self.downsample_slider.value = 1
+        self.vis_threshold_slider.value = 2
+        self.mask_morph_slider.value = 10
+        self.smpl_downsample_slider.value = 1
+        self.camera_downsample_slider.value = 1
+
+        if hasattr(self, "frame_nodes"):
+            self._update_point_clouds()
+        for handle in self.pc_handles:
+            handle.point_size = self.psize_slider.value
+        for handle in self.cam_handles:
+            handle.scale = self.camsize_slider.value
+            handle.line_thickness = 0.03 * handle.scale
+        for handle in self.gt_cam_handles:
+            handle.scale = self.camsize_slider.value
+            handle.line_thickness = 0.03 * handle.scale
+        self._update_camera_visibility()
+        self._update_gt_camera_visibility()
+        self._reset_playback_cache()
+        self._mark_playback_dirty()
+
+    def _set_playback_step(self, current_step, force=False):
+        if not hasattr(self, "frame_nodes"):
+            return
+
+        current_step = int(current_step) % self.num_frames
+        current_step_id = self.all_steps[current_step]
+        self.current_step_index = current_step
+
+        signature = self._playback_signature()
+        cache_invalid = force or signature != self._last_playback_signature
+        if cache_invalid:
+            self._visible_frame_indices = None
+            self._visible_mesh_indices = None
+            self._visible_gt_mesh_indices = None
+
+        changed = False
+        if self.dynamic_opacity_checkbox.value:
+            changed = (
+                self._update_dynamic_opacities(
+                    current_step, force_update=cache_invalid
+                )
+                or changed
+            )
+
+        show_mesh = self.gui_show_smpl.value
+        show_gt_mesh = self.show_gt_smpl
+        desired_frames = self._desired_frame_indices(current_step)
+        desired_meshes = self._desired_mesh_indices(
+            self.mesh_handles, self.mesh_step_mapping, current_step_id, show_mesh
+        )
+        desired_gt_meshes = self._desired_mesh_indices(
+            self.gt_mesh_handles,
+            self.gt_mesh_step_mapping,
+            current_step_id,
+            show_gt_mesh,
+        )
+
+        with self.server.atomic():
+            changed = (
+                self._sync_visibility_set(
+                    self.frame_nodes, "_visible_frame_indices", desired_frames
+                )
+                or changed
+            )
+            changed = (
+                self._sync_visibility_set(
+                    self.mesh_handles, "_visible_mesh_indices", desired_meshes
+                )
+                or changed
+            )
+            changed = (
+                self._sync_visibility_set(
+                    self.gt_mesh_handles,
+                    "_visible_gt_mesh_indices",
+                    desired_gt_meshes,
+                )
+                or changed
+            )
+            changed = self._update_source_video(current_step) or changed
+
+        self._last_playback_signature = signature
+        if changed:
+            self.server.flush()
+
+    @staticmethod
+    def _normalize_render_frame(frame):
+        frame = np.asarray(frame)
+        if frame.dtype != np.uint8:
+            max_value = float(np.nanmax(frame)) if frame.size > 0 else 1.0
+            if max_value > 1.5:
+                frame = np.clip(frame, 0.0, 255.0).astype(np.uint8)
+            else:
+                frame = np.clip(frame, 0.0, 1.0)
+                frame = (frame * 255).astype(np.uint8)
+        if frame.ndim == 3 and frame.shape[2] == 4:
+            frame = frame[:, :, :3]
+        return frame
+
+    def _overlay_source_frame(self, frame, current_step):
+        if not getattr(self, "export_source_overlay_checkbox", None):
+            return frame
+        if not self.export_source_overlay_checkbox.value or len(self.orig_img_list) == 0:
+            return frame
+
+        inset = self._source_frame_for_step(current_step)
+        if inset.size == 0:
+            return frame
+
+        output = frame.copy()
+        frame_h, frame_w = output.shape[:2]
+        inset_h, inset_w = inset.shape[:2]
+        if frame_h <= 0 or frame_w <= 0 or inset_h <= 0 or inset_w <= 0:
+            return output
+
+        width_ratio = float(self.export_source_overlay_width_slider.value)
+        margin = int(self.export_source_overlay_margin_slider.value)
+        target_w = max(1, int(round(frame_w * width_ratio)))
+        max_h = max(1, int(round(frame_h * 0.40)))
+        scale = min(target_w / float(inset_w), max_h / float(inset_h))
+        target_w = max(1, int(round(inset_w * scale)))
+        target_h = max(1, int(round(inset_h * scale)))
+        inset = cv2.resize(inset, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+        border = max(2, int(round(min(frame_w, frame_h) * 0.002)))
+        box_w = target_w + 2 * border
+        box_h = target_h + 2 * border
+        x0 = max(0, frame_w - box_w - margin)
+        y0 = max(0, frame_h - box_h - margin)
+        x1 = min(frame_w, x0 + box_w)
+        y1 = min(frame_h, y0 + box_h)
+
+        output[y0:y1, x0:x1] = 255
+        inner_x0 = min(frame_w, x0 + border)
+        inner_y0 = min(frame_h, y0 + border)
+        inner_x1 = min(frame_w, inner_x0 + target_w)
+        inner_y1 = min(frame_h, inner_y0 + target_h)
+        crop_w = inner_x1 - inner_x0
+        crop_h = inner_y1 - inner_y0
+        if crop_w > 0 and crop_h > 0:
+            output[inner_y0:inner_y1, inner_x0:inner_x1] = inset[:crop_h, :crop_w]
+        return output
+
+    def _get_client_render(self, client, width, height):
+        if not hasattr(client, "get_render"):
+            raise RuntimeError(
+                "This viser version does not expose client.get_render(); update viser to use MP4 export."
+            )
+        try:
+            return client.get_render(height=height, width=width, transport_format="png")
+        except TypeError:
+            return client.get_render(height=height, width=width)
+
+    @staticmethod
+    def _send_file_download_if_supported(client, video_path):
+        if not hasattr(client, "send_file_download"):
+            return False
+        with open(video_path, "rb") as f:
+            content = f.read()
+        filename = os.path.basename(video_path)
+        for args, kwargs in (
+            ((), {"filename": filename, "content": content, "mime_type": "video/mp4"}),
+            ((filename, content, "video/mp4"), {}),
+            ((filename, content), {}),
+        ):
+            try:
+                client.send_file_download(*args, **kwargs)
+                return True
+            except TypeError:
+                continue
+        return False
+
+    def _export_hybrid_video(self, client):
+        if not hasattr(self, "frame_nodes"):
+            print("Export is available after the scene finishes loading.")
+            return
+
+        fps = int(self.export_fps_slider.value)
+        width = int(self.export_width_slider.value)
+        height = int(self.export_height_slider.value)
+        os.makedirs(self.export_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        video_path = os.path.join(
+            self.export_dir, f"hybrid_current_smpl_all_points_{timestamp}.mp4"
+        )
+
+        ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+        if not os.path.exists(ffmpeg):
+            print("ffmpeg was not found; cannot export MP4.")
+            return
+
+        was_playing = getattr(self, "gui_playing", None)
+        old_playing = was_playing.value if was_playing is not None else False
+        if was_playing is not None:
+            was_playing.value = False
+
+        try:
+            self._apply_hybrid_export_preset()
+            print(
+                f"Exporting Hybrid MP4: {self.num_frames} frames, {fps} FPS, "
+                f"{width}x{height} -> {video_path}"
+            )
+
+            with tempfile.TemporaryDirectory(prefix="human3r_hybrid_export_") as tmpdir:
+                for frame_idx in range(self.num_frames):
+                    self._set_playback_step(frame_idx)
+                    time.sleep(0.05)
+                    frame = self._get_client_render(client, width=width, height=height)
+                    frame = self._normalize_render_frame(frame)
+                    frame = self._overlay_source_frame(frame, frame_idx)
+                    frame_path = os.path.join(tmpdir, f"{frame_idx:06d}.png")
+                    cv2.imwrite(frame_path, cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+
+                cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-framerate",
+                    str(fps),
+                    "-i",
+                    os.path.join(tmpdir, "%06d.png"),
+                    "-vf",
+                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    "-vcodec",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    video_path,
+                ]
+                subprocess.run(cmd, check=True)
+
+            downloaded = self._send_file_download_if_supported(client, video_path)
+            suffix = " Browser download started." if downloaded else ""
+            print(f"Hybrid MP4 exported to: {video_path}.{suffix}")
+        except Exception as exc:
+            print(f"Hybrid MP4 export failed: {exc}")
+        finally:
+            if was_playing is not None:
+                was_playing.value = old_playing
 
     def get_camera_state(self, client: viser.ClientHandle) -> CameraState:
         camera = client.camera
@@ -892,10 +1358,8 @@ class SceneHumanViewer:
                 }
             )
             step_list.append(step)
-        normalized_indices = (
-            np.array(list(range(len(pc_list))))
-            / np.array(list(range(len(pc_list)))).max()
-        )
+        frame_indices = np.array(list(range(len(pc_list))), dtype=np.float32)
+        normalized_indices = frame_indices / frame_indices.max() if len(pc_list) > 1 else frame_indices
         cmap = cm.viridis
         self.camera_colors = cmap(normalized_indices)
         return pcs, step_list
@@ -985,6 +1449,8 @@ class SceneHumanViewer:
                     self._add_pc_for_step(step)
         finally:
             self._updating_point_clouds = False
+            self._reset_playback_cache()
+            self._mark_playback_dirty()
 
     def _add_pc_for_step(self, step):
         pc = self.pcs[step]["pc"]
@@ -1048,17 +1514,17 @@ class SceneHumanViewer:
 
     def _update_dynamic_opacities(self, current_step_index: int, force_update: bool = False):
         if not self.dynamic_opacity_checkbox.value:
-            return
+            return False
             
         # Performance optimization: skip updates based on throttle setting
         if not force_update and hasattr(self, '_opacity_update_throttle'):
             if self._last_opacity_update_step == current_step_index:
-                return  # Already updated for this step
+                return False
                 
             if self._opacity_update_throttle > 0:
                 if self._opacity_frame_counter < self._opacity_update_throttle:
                     self._opacity_frame_counter += 1
-                    return
+                    return False
                 else:
                     self._opacity_frame_counter = 0  # Reset counter
         
@@ -1085,36 +1551,14 @@ class SceneHumanViewer:
                     handle.opacity = 1.0
                 else:
                     handle.opacity = self._compute_dynamic_opacity(age)
+        return True
 
     def _update_smpl_visibility(self):
-        """Update SMPL mesh visibility based on downsampling factor"""
-        downsample_factor = int(self.smpl_downsample_slider.value)
-        
-        # Update predicted meshes
-        for mesh_idx, handle in enumerate(self.mesh_handles):
-            if mesh_idx < len(self.mesh_step_mapping):
-                step = self.mesh_step_mapping[mesh_idx]
-                step_index = self.step_to_index.get(step, 0)
-                # Only show meshes at intervals defined by downsample_factor
-                should_show = (step_index % downsample_factor == 0)
-                # Only hide if SMPL is enabled and this mesh should be hidden
-                if self.gui_show_smpl.value:
-                    handle.visible = should_show
-                else:
-                    handle.visible = False
-        
-        # Update GT meshes
-        for mesh_idx, handle in enumerate(self.gt_mesh_handles):
-            if mesh_idx < len(self.gt_mesh_step_mapping):
-                step = self.gt_mesh_step_mapping[mesh_idx]
-                step_index = self.step_to_index.get(step, 0)
-                # Only show meshes at intervals defined by downsample_factor
-                should_show = (step_index % downsample_factor == 0)
-                # Only hide if GT SMPL is enabled and this mesh should be hidden
-                if self.show_gt_smpl:
-                    handle.visible = should_show
-                else:
-                    handle.visible = False
+        if hasattr(self, "frame_nodes"):
+            current_step = getattr(self, "current_step_index", 0)
+            self._set_playback_step(current_step, force=True)
+        else:
+            self._mark_playback_dirty()
 
     def add_pc(self, step):
         pc = self.pcs[step]["pc"]
@@ -1296,6 +1740,9 @@ class SceneHumanViewer:
         def _(_) -> None:
             gui_framerate.value = int(gui_framerate_options.value)
 
+        self.gui_timestep = gui_timestep
+        self.gui_playing = gui_playing
+        self.gui_framerate = gui_framerate
         prev_timestep = gui_timestep.value
         self.current_step_index = prev_timestep
 
@@ -1303,15 +1750,11 @@ class SceneHumanViewer:
         def _(_) -> None:
             nonlocal prev_timestep
             current_timestep = gui_timestep.value
-            with self.server.atomic():
-                self.frame_nodes[current_timestep].visible = True
-                self.frame_nodes[prev_timestep].visible = False
             prev_timestep = current_timestep
-            self.current_step_index = current_timestep
-            # dynamic opacity update on step change
-            if self.dynamic_opacity_checkbox.value:
-                self._update_dynamic_opacities(current_timestep)
-            self.server.flush()  # Optional!
+            self._mark_playback_dirty()
+            if hasattr(self, "frame_nodes"):
+                self._set_playback_step(current_timestep, force=True)
+                self._playback_dirty = False
 
         self.server.add_frame(
             "/frames",
@@ -1334,6 +1777,7 @@ class SceneHumanViewer:
 
         prev_timestep = gui_timestep.value
         while True:
+            old_step = gui_timestep.value
             if self.on_replay:
                 pass
             else:
@@ -1341,48 +1785,14 @@ class SceneHumanViewer:
                     gui_timestep.value = (gui_timestep.value + 1) % self.num_frames
 
             current_step = gui_timestep.value
-            self.current_step_index = current_step
-            
-            for i, frame_node in enumerate(self.frame_nodes):
-                if self.hybrid_mode:
-                    frame_node.visible = i <= current_step
-                else:
-                    frame_node.visible = i <= current_step if not self.fourd else i == current_step
-            
-            # When playing, continuously update dynamic opacities (with throttling for performance)
-            if self.dynamic_opacity_checkbox.value:
-                self._update_dynamic_opacities(current_step)
-
-            show_mesh = self.gui_show_smpl.value
-            show_gt_mesh = self.show_gt_smpl
-            downsample_factor = int(self.smpl_downsample_slider.value)
-            
-            if self.hybrid_mode:
-                for mesh_idx, mesh_handle in enumerate(self.mesh_handles):
-                    if mesh_idx < len(self.mesh_step_mapping):
-                        mesh_step = self.mesh_step_mapping[mesh_idx]
-                        step_index = self.step_to_index.get(mesh_step, 0)
-                        should_show_by_downsample = (step_index % downsample_factor == 0)
-                        mesh_handle.visible = (mesh_step == current_step) and show_mesh and should_show_by_downsample
-                for mesh_idx, gt_mesh_handle in enumerate(self.gt_mesh_handles):
-                    if mesh_idx < len(self.gt_mesh_step_mapping):
-                        gt_mesh_step = self.gt_mesh_step_mapping[mesh_idx]
-                        step_index = self.step_to_index.get(gt_mesh_step, 0)
-                        should_show_by_downsample = (step_index % downsample_factor == 0)
-                        gt_mesh_handle.visible = (gt_mesh_step == current_step) and show_gt_mesh and should_show_by_downsample
-            else:
-                for mesh_idx, mesh_handle in enumerate(self.mesh_handles):
-                    if mesh_idx < len(self.mesh_step_mapping):
-                        step = self.mesh_step_mapping[mesh_idx]
-                        step_index = self.step_to_index.get(step, 0)
-                        should_show_by_downsample = (step_index % downsample_factor == 0)
-                        mesh_handle.visible = show_mesh and should_show_by_downsample
-                for mesh_idx, gt_mesh_handle in enumerate(self.gt_mesh_handles):
-                    if mesh_idx < len(self.gt_mesh_step_mapping):
-                        step = self.gt_mesh_step_mapping[mesh_idx]
-                        step_index = self.step_to_index.get(step, 0)
-                        should_show_by_downsample = (step_index % downsample_factor == 0)
-                        gt_mesh_handle.visible = show_gt_mesh and should_show_by_downsample
+            should_refresh = (
+                self._playback_dirty
+                or gui_playing.value
+                or int(current_step) != int(old_step)
+            )
+            if should_refresh:
+                self._set_playback_step(current_step, force=self._playback_dirty)
+                self._playback_dirty = False
 
             time.sleep(1.0 / gui_framerate.value)
 

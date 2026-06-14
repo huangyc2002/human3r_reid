@@ -49,6 +49,7 @@ pip install git+https://github.com/nerfstudio-project/gsplat.git
 # for evaluation
 pip install evo
 pip install open3d
+pip install gdown
 ```
 
 3. Compile the cuda kernels for RoPE (as in CroCo v2).
@@ -65,7 +66,7 @@ Run the following commands to download all models and checkpoints into the `src/
 bash scripts/fetch_smplx.sh
 
 # Human3R checkpoints
-huggingface-cli download faneggg/human3r human3r_896L.pth --local-dir ./src
+hf download faneggg/human3r human3r_896L.pth --local-dir ./src
 ```
 
 ### Inference Demo
@@ -88,7 +89,23 @@ CUDA_VISIBLE_DEVICES=0 python demo.py --model_path src/human3r_896L.pth \
 ```
 
 ### Evaluation
-Please refer to the [eval.md](docs/eval.md) for more details.
+#### 3dpw-oc
+CUDA_VISIBLE_DEVICES=0 accelerate launch --num_processes 1 --main_process_port 29550 eval/global_human/launch.py \
+  --weights src/human3r_896L.pth \
+  --output_dir eval_results/global_human/3dpw_oc_human3r_896L \
+  --eval_dataset 3dpw-oc \
+  --size 512 \
+  --reset_interval 100 \
+  --use_ttt3r
+
+#### 3dpw-pc
+CUDA_VISIBLE_DEVICES=0 accelerate launch --num_processes 1 --main_process_port 29551 eval/global_human/launch.py \
+  --weights src/human3r_896L.pth \
+  --output_dir eval_results/global_human/3dpw_pc_human3r_896L \
+  --eval_dataset 3dpw-pc \
+  --size 512 \
+  --reset_interval 100 \
+  --use_ttt3r
 
 ### Model Cards
 Please refer to the [inference.md](docs/inference.md) for using different backbones.

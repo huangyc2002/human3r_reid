@@ -4,10 +4,6 @@
 # --------------------------------------------------------
 # modified from DUSt3R
 
-from .linear_head import LinearPts3d, LinearPts3d_Desc, LinearPts3dPose
-from .dpt_head import DPTPts3dPose, DPTPts3dPoseSMPL, NaiveDPTPts3dPoseSMPL
-
-
 def head_factory(
     head_type,
     output_mode,
@@ -21,20 +17,32 @@ def head_factory(
 ):
     """ " build a prediction head for the decoder"""
     if head_type == "linear" and output_mode == "pts3d":
+        from .linear_head import LinearPts3d
+
         return LinearPts3d(net, has_conf, has_depth, has_rgb, has_pose_conf)
     elif head_type == "linear" and output_mode == "pts3d+pose":
+        from .linear_head import LinearPts3dPose
+
         return LinearPts3dPose(net, has_conf, has_rgb, has_pose)
     elif head_type == "linear" and output_mode.startswith("pts3d+desc"):
+        from .linear_head import LinearPts3d_Desc
+
         local_feat_dim = int(output_mode[10:])
         return LinearPts3d_Desc(net, has_conf, has_depth, local_feat_dim)
     elif head_type == "dpt" and output_mode == "pts3d":
         raise NotImplementedError(f"unexpected {head_type=} and {output_mode=}")
         return create_dpt_head(net, has_conf=has_conf)
     elif head_type == "dpt" and output_mode == "pts3d+pose":
+        from .dpt_head import DPTPts3dPose
+
         return DPTPts3dPose(net, has_conf, has_rgb, has_pose)
     elif head_type == "dpt" and output_mode == "pts3d+pose+smpl":
+        from .dpt_head import DPTPts3dPoseSMPL
+
         return DPTPts3dPoseSMPL(net, has_conf, has_rgb, has_pose, has_msk)
     elif head_type == "dpt" and output_mode == "naive":
+        from .dpt_head import NaiveDPTPts3dPoseSMPL
+
         return NaiveDPTPts3dPoseSMPL(net, has_conf, has_rgb, has_pose)
     else:
         raise NotImplementedError(f"unexpected {head_type=} and {output_mode=}")

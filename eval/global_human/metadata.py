@@ -1,4 +1,5 @@
 import os
+import sys
 import torch
 import numpy as np
 import pickle
@@ -19,6 +20,22 @@ def create_emdb(split):
         "get_seq_func": lambda img_path, split, annots: get_seq_emdb(img_path, split, annots),
         "get_annot_func": lambda img_path, split: get_annot_emdb(img_path, split),
         "is_global": lambda split: {1: False, 2: True}[split],
+    }
+
+def create_3dpw_occlusion(name):
+    return {
+        "img_path": os.environ.get("HUMAN3R_3DPW_DIR", "/data/dataset/huangyuchen/3DPW"),
+        "dir_path_func": lambda img_path, seq: os.path.join(f"{img_path}/imageFiles/{seq}"),
+        "seq_list": None,
+        "full_seq": True,
+        "mask_path_func": lambda filelist: [],
+        "split": "test",
+        "subsample": 1,
+        "get_view_func": lambda inputs: load_view_3dpw(*inputs[:3]),
+        "get_seq_func": lambda img_path, split, annots: get_seq_3dpw(img_path, split, annots),
+        "get_annot_func": lambda img_path, split: get_annot(img_path, split, name),
+        "is_global": lambda split: False,
+        "dpmesh_metrics": True,
     }
 
 dataset_metadata = {
@@ -47,6 +64,8 @@ dataset_metadata = {
         "get_annot_func": lambda img_path, split: get_annot(img_path, split, "3dpw"),
         "is_global": lambda split: False,
     },
+    "3dpw-oc": create_3dpw_occlusion("3dpw-oc"),
+    "3dpw-pc": create_3dpw_occlusion("3dpw-pc"),
     "emdb1": create_emdb(1),
     "emdb2": create_emdb(2),
     "rich": {
@@ -67,6 +86,12 @@ dataset_metadata = {
 
 def get_annot(img_path, split, dataset):
     annot_file = os.path.join(f"eval/global_human/annots/{dataset}_{split}.pkl")
+    # Some local annotation files may be generated with NumPy 2.x and then
+    # loaded in an older NumPy environment, where numpy._core is unavailable.
+    if "numpy._core" not in sys.modules:
+        sys.modules["numpy._core"] = np.core
+    if "numpy._core.numeric" not in sys.modules:
+        sys.modules["numpy._core.numeric"] = np.core.numeric
     with open(annot_file, 'rb') as f:
         annots = pickle.load(f)
     return annots

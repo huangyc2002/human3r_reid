@@ -1,5 +1,6 @@
 import sys
 import os
+import importlib.util
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 from collections import OrderedDict
@@ -97,10 +98,33 @@ def strip_module_mhmr(state_dict):
     return new_state_dict
 
 
+def _get_state_dict(checkpoint):
+    if isinstance(checkpoint, dict):
+        for key in ("state_dict", "model", "model_state_dict", "net"):
+            value = checkpoint.get(key)
+            if isinstance(value, dict):
+                return value
+    return checkpoint
+
+
+def _normalize_reid_key(key):
+    for prefix in ("module.base.", "base.", "module."):
+        if key.startswith(prefix):
+            key = key[len(prefix):]
+    return key
+
+
 def load_model(model_path, device, verbose=True):
     if verbose:
         print("... loading model from", model_path)
-    ckpt = torch.load(model_path, map_location="cpu")
+    # PyTorch >=2.6 defaults torch.load(weights_only=True), while this
+    # checkpoint stores python objects (e.g., OmegaConf args).
+    # Explicitly disable weights-only loading for trusted local checkpoints.
+    try:
+        ckpt = torch.load(model_path, map_location="cpu", weights_only=False)
+    except TypeError:
+        # Backward compatibility for older PyTorch versions without this arg.
+        ckpt = torch.load(model_path, map_location="cpu")
     args = ckpt["args"].model.replace(
         "ManyAR_PatchEmbed", "PatchEmbedDust3R"
     )  # ManyAR only for aspect ratio not consistent
@@ -292,6 +316,10 @@ class ARCroco3DStereo(CroCoNet):
         self.dec_num_heads = self.croco_args["dec_num_heads"]
         self.pose_head_flag = config.pose_head
         self.msk_head_flag = config.msk_head
+        self.reid_model = None
+        self.reid_load_failed = False
+        self.reid_mask_threshold = 0.3
+        self.reid_tracking_weight = 0.5
         if self.pose_head_flag:
             self.pose_token = nn.Parameter(
                 torch.randn(1, 1, self.dec_embed_dim) * 0.02, requires_grad=True
@@ -621,9 +649,9 @@ class ARCroco3DStereo(CroCoNet):
                 self.cross_values_y,
                 self.downstream_head.mlp_classif,
                 self.downstream_head.mlp_offset,
-                self.downstream_head.decpose, 
-                self.downstream_head.decshape, 
-                self.downstream_head.deccam, 
+                self.downstream_head.decpose,
+                self.downstream_head.decshape,
+                self.downstream_head.deccam,
                 self.downstream_head.decexpression,
             ]
 
@@ -633,6 +661,220 @@ class ARCroco3DStereo(CroCoNet):
             freeze_all_params(to_be_frozen["mhmr"])
         else:
             freeze_all_params(to_be_frozen[freeze])
+
+    def _get_reid_model(self, device):
+        if hasattr(self, "reid_model") and self.reid_model is not None:
+            return self.reid_model.to(device).eval()
+        if getattr(self, "reid_load_failed", False):
+            return None
+
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        project_dir = os.path.join(root, "Project")
+        model_file = os.path.join(project_dir, "model.py")
+        weight_file = os.path.join(project_dir, "_MODEL", "model_best.pth.tar")
+        if not (os.path.isfile(model_file) and os.path.isfile(weight_file)):
+            self.reid_load_failed = True
+            return None
+
+        try:
+            spec = importlib.util.spec_from_file_location("human3r_reid_project_model", model_file)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            reid_model = module.VLADRFeatureExtractor()
+            try:
+                checkpoint_data = torch.load(weight_file, map_location="cpu", weights_only=False)
+            except TypeError:
+                checkpoint_data = torch.load(weight_file, map_location="cpu")
+            state_dict = _get_state_dict(checkpoint_data)
+            current = reid_model.state_dict()
+            filtered = {}
+            for key, value in state_dict.items():
+                key = _normalize_reid_key(key)
+                if key in current and getattr(value, "shape", None) == current[key].shape:
+                    filtered[key] = value
+            if not any(k.startswith("image_encoder.") for k in filtered):
+                self.reid_load_failed = True
+                return None
+            reid_model.load_state_dict(filtered, strict=False)
+            reid_model.eval()
+            freeze_all_params([reid_model])
+            self.reid_model = reid_model.to(device)
+        except Exception as exc:
+            printer.warning(f"ReID model disabled: {exc}")
+            self.reid_load_failed = True
+            return None
+        return self.reid_model
+
+    def _semantic_mask_to_instance_masks(
+        self, msks, img_id, loc, threshold=0.5, y_weight=0.25, chunk_size=50000
+    ):
+        _, H, W, _ = msks.shape
+        N = loc.shape[0]
+        instance_masks = torch.zeros((N, H, W), dtype=torch.bool, device=msks.device)
+        if N == 0:
+            return instance_masks
+
+        for b in img_id.unique():
+            person_idx = torch.where(img_id == b)[0]
+            if person_idx.numel() == 0:
+                continue
+
+            seeds = loc[person_idx].float()
+            fg = msks[b, :, :, 0] > threshold
+            ys, xs = torch.where(fg)
+            if xs.numel() == 0:
+                continue
+
+            pixels = torch.stack([xs, ys], dim=1).float()
+            assignments = []
+            for start in range(0, pixels.shape[0], chunk_size):
+                pix = pixels[start:start + chunk_size]
+                dx = pix[:, None, 0] - seeds[None, :, 0]
+                dy = pix[:, None, 1] - seeds[None, :, 1]
+                dist = dx.pow(2) + y_weight * dy.pow(2)
+                assignments.append(dist.argmin(dim=1))
+            assign = torch.cat(assignments, dim=0)
+
+            for local_k, global_k in enumerate(person_idx):
+                pix_k = pixels[assign == local_k]
+                if pix_k.numel() == 0:
+                    continue
+                x = pix_k[:, 0].long().clamp(0, W - 1)
+                y = pix_k[:, 1].long().clamp(0, H - 1)
+                instance_masks[global_k, y, x] = True
+        return instance_masks
+
+    def _bboxes_from_instance_masks(self, instance_masks, loc=None, min_pixels=30):
+        _, H, W = instance_masks.shape
+        bboxes = []
+        valid = []
+        for k, mask in enumerate(instance_masks):
+            ys, xs = torch.where(mask)
+            if xs.numel() < min_pixels:
+                bboxes.append(None)
+                valid.append(False)
+                continue
+            x1 = xs.min().item()
+            y1 = ys.min().item()
+            x2 = xs.max().item()
+            y2 = ys.max().item()
+            if loc is not None:
+                width = x2 - x1 + 1
+                height = y2 - y1 + 1
+                if width > height:
+                    cx = float(loc[k, 0].item())
+                    width = height
+                    x1 = int(round(cx - width / 2))
+                    x1 = max(0, min(x1, W - width))
+                    x2 = x1 + width - 1
+            bboxes.append((x1, y1, x2, y2))
+            valid.append(True)
+        return bboxes, torch.tensor(valid, dtype=torch.bool, device=instance_masks.device)
+
+    def _refine_reid_bbox(self, box, H, W, target_ratio=0.5):
+        if box is None:
+            return None
+        x1, y1, x2, y2 = box
+        bw = max(1.0, x2 - x1 + 1)
+        bh = max(1.0, y2 - y1 + 1)
+        cx = (x1 + x2) * 0.5
+        cy = (y1 + y2) * 0.5
+
+        if bw / bh > target_ratio:
+            bh = bw / target_ratio
+        else:
+            bw = bh * target_ratio
+
+        x1 = int(max(0, cx - bw / 2))
+        x2 = int(min(W - 1, cx + bw / 2))
+        y1 = int(max(0, cy - bh / 2))
+        y2 = int(min(H - 1, cy + bh / 2))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return x1, y1, x2, y2
+
+    def _crop_reid_images(self, imgs, img_id, bboxes, valid, out_size=(256, 128)):
+        _, _, H, W = imgs.shape
+        crops = []
+        refined_valid = valid.clone()
+        refined_boxes = imgs.new_full((len(bboxes), 4), -1.0)
+        for k, box in enumerate(bboxes):
+            box = self._refine_reid_bbox(box, H, W)
+            if box is None:
+                refined_valid[k] = False
+                crops.append(torch.zeros((3, out_size[0], out_size[1]), device=imgs.device, dtype=imgs.dtype))
+                continue
+
+            x1, y1, x2, y2 = box
+            refined_boxes[k] = torch.tensor([x1, y1, x2, y2], device=imgs.device, dtype=imgs.dtype)
+            crop = imgs[img_id[k], :, y1:y2 + 1, x1:x2 + 1]
+            crop = F.interpolate(
+                crop[None],
+                size=out_size,
+                mode="bilinear",
+                align_corners=False,
+            )[0]
+            crops.append(crop)
+
+        if len(crops) == 0:
+            return imgs.new_zeros((0, 3, out_size[0], out_size[1])), refined_valid, refined_boxes
+        return torch.stack(crops, dim=0), refined_valid, refined_boxes
+
+    def _extract_reid_features_from_masks(self, imgs, msks, img_id, loc):
+        empty_boxes = imgs.new_full((loc.shape[0], 4), -1.0)
+        if msks is None or loc.shape[0] == 0:
+            return None, None, empty_boxes
+
+        reid_model = self._get_reid_model(imgs.device)
+        instance_masks = self._semantic_mask_to_instance_masks(
+            msks, img_id, loc, threshold=self.reid_mask_threshold
+        )
+        bboxes, valid = self._bboxes_from_instance_masks(instance_masks, loc=loc)
+        crops, valid, refined_boxes = self._crop_reid_images(imgs, img_id, bboxes, valid)
+        if reid_model is None:
+            return None, valid.unsqueeze(0), refined_boxes
+
+        with torch.no_grad():
+            feats = reid_model(crops, normalize=True)
+        feats = feats.float().unsqueeze(0)
+        return feats, valid.unsqueeze(0), refined_boxes
+
+    def _add_reid_to_tracking_cost(self, smpl_cost, last_reid_feat, cur_reid_feat, last_reid_valid, cur_reid_valid):
+        if (
+            last_reid_feat is None
+            or cur_reid_feat is None
+            or last_reid_valid is None
+            or cur_reid_valid is None
+        ):
+            return smpl_cost
+        reid_sim = torch.matmul(last_reid_feat, cur_reid_feat.transpose(1, 2))
+        valid_pairs = last_reid_valid[:, :, None] & cur_reid_valid[:, None, :]
+        return smpl_cost + torch.where(
+            valid_pairs, self.reid_tracking_weight * reid_sim, torch.zeros_like(reid_sim)
+        )
+
+    def _smooth_current_reid_features(
+        self, cur_reid_feat, cur_reid_valid, last_reid_feat, last_reid_valid, indices1, valid1, momentum=0.8
+    ):
+        if (
+            cur_reid_feat is None
+            or last_reid_feat is None
+            or cur_reid_valid is None
+            or last_reid_valid is None
+            or valid1 is None
+            or not valid1.any()
+        ):
+            return cur_reid_feat, cur_reid_valid
+
+        safe_indices = indices1.clamp_min(0)
+        gather_idx = safe_indices[..., None].expand(-1, -1, last_reid_feat.shape[-1])
+        old_feat = last_reid_feat.gather(1, gather_idx)
+        old_valid = last_reid_valid.gather(1, safe_indices)
+        update_valid = valid1 & cur_reid_valid & old_valid
+        smoothed = F.normalize(momentum * old_feat + (1 - momentum) * cur_reid_feat, dim=-1)
+        cur_reid_feat = torch.where(update_valid[..., None], smoothed, cur_reid_feat)
+        cur_reid_valid = cur_reid_valid | update_valid
+        return cur_reid_feat, cur_reid_valid
 
     def _set_prediction_head(self, *args, **kwargs):
         """No prediction head"""
@@ -808,7 +1050,7 @@ class ARCroco3DStereo(CroCoNet):
             mhmr_img_out = [self.backbone(selected_imgs_mhmr)] # image[bs, 3, h, w] -> image feature [bs, h_nb_patches * w_nb_patches, D]
         else:
             raise NotImplementedError
-        
+
         mhmr_full_out = [
             torch.zeros(
                 len(views) * batch_size, *mhmr_img_out[0].shape[1:], device=mhmr_img_out[0].device
@@ -944,7 +1186,7 @@ class ARCroco3DStereo(CroCoNet):
         bs = K.shape[0]
         _h, _w = n_patch
         points = torch.stack([
-            torch.arange(0,_h,1).reshape(-1,1).repeat(1,_w), 
+            torch.arange(0,_h,1).reshape(-1,1).repeat(1,_w),
             torch.arange(0,_w,1).reshape(1,-1).repeat(_h,1)],
             -1).to(K.device).float() # [h,w,2]
         points = points * self.bb_patch_size + self.bb_patch_size // 2 # move to pixel space - we give the pixel center of each token
@@ -955,7 +1197,7 @@ class ARCroco3DStereo(CroCoNet):
 
         # Repeat for each element of the batch
         z_K = rays_embeddings.reshape(bs,_h,_w,self.camera_embed_dim) # [bs,h,w,99]
-        return z_K 
+        return z_K
 
     def smpl_tokenizer_mhmr(self, feat, pos, views, inference=False):
         feat = torch.stack([f.detach() for f in feat], dim=0) #(num_view, bs, 576, 1024)
@@ -982,7 +1224,7 @@ class ARCroco3DStereo(CroCoNet):
             # K = get_camera_parameters(self.mhmr_img_res, device=feat.device)
             # K = K.expand(feat.shape[0], -1, -1)
             feat_K = self.embedd_camera(K, [n_patch, n_patch]) # Embed viewing directions. [num_view * bs,h,w,99]
-        
+
         if inference:
             scores = nms(scores, kernel=3) # (num_view * bs, 1, h, w)
             _scores = scores.permute((0, 2, 3, 1)) # (num_view * bs, h, w, 1)
@@ -998,11 +1240,11 @@ class ARCroco3DStereo(CroCoNet):
             img_id = torch.where(smpl_mask)[0]
             h_id, w_id = smpl_uv.T
 
-        # Scores  
+        # Scores
         scores = scores.permute((0, 2, 3, 1)) # (num_view * bs, h, w, 1)
         if self.msk_head_flag:
             msks = msks.permute((0, 2, 3, 1)) # (num_view * bs, h, w, 1)
-        
+
         # Head token and offset
         feat_central = feat[img_id, h_id, w_id] # (nvh, 1024)
         offset = self.downstream_head.mlp_offset(feat_central)# [nhv,2]
@@ -1020,7 +1262,7 @@ class ARCroco3DStereo(CroCoNet):
             queries_xy = self.cross_queries_x[h_id] + self.cross_queries_y[w_id]
             # Add the embedding to the central features.
             feat_central = feat_central + queries_xy # [nhv, 1123]
-            # Inject leared embeddings for key/values at detected locations. 
+            # Inject leared embeddings for key/values at detected locations.
             values_xy = self.cross_values_x[h_id] + self.cross_values_y[w_id]
             feat_all[img_id, :, h_id, w_id] += values_xy  # [bs, 1123, nh, nw]
             feat_all = rearrange(feat_all, "b c h w -> b (h w) c") # (num_view * bs, nh*nw, 1024)
@@ -1032,18 +1274,18 @@ class ARCroco3DStereo(CroCoNet):
         else:
             # concat with mask token
             full_out = torch.zeros(
-                num_view * batch_size, max_humans, feat_central.shape[1], 
+                num_view * batch_size, max_humans, feat_central.shape[1],
                 device=feat_central.device
             )
             full_out[smpl_mask] += feat_central
             full_out[~smpl_mask] += self.mhmr_masked_smpl_token
 
             loc_full_out = torch.zeros(
-                num_view * batch_size, max_humans, loc.shape[1], 
+                num_view * batch_size, max_humans, loc.shape[1],
                 device=loc.device
             )
             loc_full_out[smpl_mask] += loc
-        
+
             head_token = full_out
             head_loc = loc_full_out
             expand = lambda x: x.expand(num_view * batch_size, max_humans , -1)
@@ -1051,13 +1293,13 @@ class ARCroco3DStereo(CroCoNet):
         if self.output_mode == "naive":
             # Get initial smpl token from MHMR
             pred_body_pose, pred_betas, pred_cam, pred_expression = [expand(x) for x in
-                    [self.downstream_head.init_body_pose, 
-                    self.downstream_head.init_betas, 
-                    self.downstream_head.init_cam, 
+                    [self.downstream_head.init_body_pose,
+                    self.downstream_head.init_betas,
+                    self.downstream_head.init_cam,
                     self.downstream_head.init_expression,
                     ]]
             head_token = torch.cat([
-                head_token, pred_body_pose, pred_betas, pred_cam, 
+                head_token, pred_body_pose, pred_betas, pred_cam,
                 ], dim=-1)  # training: [bs, 10, 1454]; inference: [nhv, 1454]
 
         if inference:
@@ -1065,8 +1307,8 @@ class ARCroco3DStereo(CroCoNet):
             for i in range(num_view * batch_size):
                 if self.output_mode == "naive":
                     smpl_query = self.transformer(
-                        head_token[img_id == i].unsqueeze(0), 
-                        context=feat_all[i].unsqueeze(0), 
+                        head_token[img_id == i].unsqueeze(0),
+                        context=feat_all[i].unsqueeze(0),
                         mask=None) # train:[bs, 10, 1024]), inference:[1, nhv, 1024]
                 else:
                     smpl_query = head_token[img_id == i].unsqueeze(0)   # use mhmr vit token
@@ -1079,8 +1321,8 @@ class ARCroco3DStereo(CroCoNet):
         else:
             if self.output_mode == "naive":
                 smpl_query = self.transformer(
-                    head_token, 
-                    context=feat_all, 
+                    head_token,
+                    context=feat_all,
                     mask=smpl_mask.type(torch.float32)) # [bs, 10, 1024])
             else:
                 smpl_query = head_token   # use mhmr vit token
@@ -1091,7 +1333,7 @@ class ARCroco3DStereo(CroCoNet):
             smpl_pos_list = full_pos.chunk(num_view, dim=0)
 
         return (
-            scores.chunk(num_view, dim=0), 
+            scores.chunk(num_view, dim=0),
             smpl_query_list,
             smpl_pos_list,
             loc_list,
@@ -1114,7 +1356,7 @@ class ARCroco3DStereo(CroCoNet):
         if inference:
             num_humans = [l.shape[1] for l in loc]
             img_id = torch.repeat_interleave(
-                torch.arange(len(loc), device=loc[0].device), 
+                torch.arange(len(loc), device=loc[0].device),
                 torch.tensor(num_humans, device=loc[0].device)
             )
             loc = torch.cat([l.squeeze(0) for l in loc], dim=0) # (nvh, 2)
@@ -1142,11 +1384,11 @@ class ARCroco3DStereo(CroCoNet):
         else:
             # concat with mask token and mean SMPL params
             full_out = torch.zeros(
-                num_view * batch_size, max_humans, feat_central.shape[1], 
+                num_view * batch_size, max_humans, feat_central.shape[1],
                 device=feat_central.device
             )
             full_pos = torch.zeros(
-                num_view * batch_size, max_humans, pos_central.shape[1], 
+                num_view * batch_size, max_humans, pos_central.shape[1],
                 device=pos_central.device, dtype=pos_central.dtype,
             )
             full_out[smpl_mask] += feat_central
@@ -1155,7 +1397,7 @@ class ARCroco3DStereo(CroCoNet):
             smpl_query = full_out
 
             uv_full_out = torch.zeros(
-                num_view * batch_size, max_humans, smpl_uv.shape[1], 
+                num_view * batch_size, max_humans, smpl_uv.shape[1],
                 device=loc.device,
                 dtype=smpl_uv.dtype
             )
@@ -1185,7 +1427,7 @@ class ARCroco3DStereo(CroCoNet):
             num_humans = [t.shape[1] for t in tk_mhmr]
             num_view = len(tk_mhmr)
             img_id = torch.repeat_interleave(
-                torch.arange(num_view, device=tk_mhmr[0].device), 
+                torch.arange(num_view, device=tk_mhmr[0].device),
                 torch.tensor(num_humans, device=tk_mhmr[0].device)
             )
             tk_mhmr = torch.cat([t.squeeze(0) for t in tk_mhmr], dim=0) # (nvh, 1024)
@@ -1198,7 +1440,7 @@ class ARCroco3DStereo(CroCoNet):
             tk_mhmr = torch.stack([t.detach() for t in tk_mhmr], dim=0) #(num_view, bs, 10, 1024)
             tk_cut3r = torch.stack([t.detach() for t in tk_cut3r], dim=0) #(num_view, bs, 10, 1024)
             num_view, batch_size = tk_mhmr.shape[:2]
-        
+
             tk_mhmr = tk_mhmr.view(-1, *tk_mhmr.shape[2:]) #(num_view * bs, 10, 1024)
             tk_cut3r = tk_cut3r.view(-1, *tk_cut3r.shape[2:]) #(num_view * bs, 10, 1024)
             tk = torch.cat([tk_mhmr, tk_cut3r], dim=-1) #(num_view * bs, 10, 2048)
@@ -1216,7 +1458,7 @@ class ARCroco3DStereo(CroCoNet):
             mhmr_feat, pos, views, inference)
         smpl_tk_cut3r, pos_cut3r, smpl_uv_cut3r = self.smpl_tokenizer_cut3r(
             feat, pos, views, smpl_loc, inference)
-        
+
         # fuse CUT3R and MHMR smpl tokens
         smpl_query = self.token_fuse(smpl_tk_mhmr, smpl_tk_cut3r, inference)
         pos_central = pos_cut3r
@@ -1443,9 +1685,12 @@ class ARCroco3DStereo(CroCoNet):
         all_state_args = []
         last_smpl_tk = None
         last_smpl_id = None
+        last_reid_feat = None
+        last_reid_valid = None
         max_smpl_id = -1
         reset_mask = False
         for i, _view in enumerate(views):
+
             view = to_gpu(_view, device)
             batch_size = view["img"].shape[0]
             img_mask = view["img_mask"].reshape(
@@ -1475,16 +1720,18 @@ class ARCroco3DStereo(CroCoNet):
             shape = shapes
             feat_i = img_out[-1]
             pos_i = img_pos
-            
+
             # MHMR vit
             imgs_mhmr = view["img_mhmr"].unsqueeze(0)  # Shape: (1, batch_size, C, H, W)
             imgs_mhmr = imgs_mhmr.view(
                 -1, *imgs_mhmr.shape[2:]
             )  # Shape: (num_views * batch_size, C, H, W)
-            selected_imgs_mhmr = imgs_mhmr[img_masks_flat]
+            selected_imgs_mhmr_raw = imgs_mhmr[img_masks_flat]
+            selected_imgs_mhmr = selected_imgs_mhmr_raw
             if selected_imgs_mhmr.size(0) > 0:
                 mean = torch.tensor([0.485, 0.456, 0.406], device=device)[None, :, None, None]
                 std = torch.tensor([0.229, 0.224, 0.225], device=device)[None, :, None, None]
+
                 selected_imgs_mhmr = (selected_imgs_mhmr * 0.5 + 0.5 - mean) / std
                 mhmr_img_out = [self.backbone(selected_imgs_mhmr)] # image[bs, 3, h, w] -> image feature [bs, h_patches*w_patches, D]
             feat_mhmr_i = mhmr_img_out[-1]
@@ -1493,6 +1740,7 @@ class ARCroco3DStereo(CroCoNet):
             n_patch_mhmr = self.bb_token_res
             scores = self.downstream_head.detect_mhmr(feat_mhmr_i) #(num_view * bs, h_patches*w_patches, 1)
             scores = rearrange(scores, "b (nh nw) c -> b c nh nw", nh=n_patch_mhmr, nw=n_patch_mhmr) # [num_view * bs, h_nb_patches * w_nb_patches, 1] -> [num_view * bs, 1, h, w]
+            msks = None
             if self.msk_head_flag:
                 msks = self.downstream_head.segment(feat_mhmr_i) # low-res mask
                 msks = rearrange(msks, "b (nh nw) c -> b c nh nw", nh=n_patch_mhmr, nw=n_patch_mhmr)
@@ -1506,11 +1754,17 @@ class ARCroco3DStereo(CroCoNet):
             img_id, h_id, w_id = idx[0], idx[1], idx[2]
 
             # Head token and offset
+
             feat_central_mhmr = feat_mhmr_i[img_id, h_id, w_id] # (nvh, 1024)
+
+
             offset = self.downstream_head.mlp_offset(feat_central_mhmr)# [nhv,2]
             # Distance for estimating the 3D location in 3D space
             loc = torch.stack([w_id, h_id]).permute(1,0) # x,y
-            loc = (loc + 0.5 + offset) * self.bb_patch_size # Moving to higher res the location of the pelvis
+            loc = (loc + 0.5 + offset) * self.bb_patch_size
+            cur_reid_feat, cur_reid_valid, reid_bbox_mhmr = self._extract_reid_features_from_masks(
+                selected_imgs_mhmr_raw, msks, img_id, loc
+            )
 
             smpl_tk_mhmr = feat_central_mhmr.unsqueeze(0)   # use mhmr vit token
 
@@ -1520,8 +1774,19 @@ class ARCroco3DStereo(CroCoNet):
                 feat_i, "b (nh nw) c -> b nh nw c", nh=n_patch_cut3r[0], nw=n_patch_cut3r[1]) # (num_view * bs, h, w, 1024)
             pos_cut3r_i = rearrange(
                 pos_i, "b (nh nw) c -> b nh nw c", nh=n_patch_cut3r[0], nw=n_patch_cut3r[1]) # (num_view * bs, h, w, 2)
-            
+
+
             loc_cut3r = unpad_uv(loc, self.mhmr_img_res, *shape[0])
+            reid_bbox = reid_bbox_mhmr
+            if reid_bbox_mhmr.numel() > 0:
+                bbox_pts = reid_bbox_mhmr.reshape(-1, 2, 2)
+                bbox_valid = (reid_bbox_mhmr >= 0).all(dim=1)
+                reid_bbox = unpad_uv(bbox_pts, self.mhmr_img_res, *shape[0]).reshape(-1, 4)
+                reid_bbox = torch.where(
+                    bbox_valid[:, None],
+                    reid_bbox,
+                    reid_bbox.new_full(reid_bbox.shape, -1.0),
+                )
             smpl_uv_cut3r = (loc_cut3r // self.croco_args['patch_size']).int()
             w_id_cut3r, h_id_cut3r = smpl_uv_cut3r.T
             feat_central_cut3r = feat_cut3r_i[img_id, h_id_cut3r, w_id_cut3r] # (nvh, 1024)
@@ -1536,13 +1801,15 @@ class ARCroco3DStereo(CroCoNet):
 
             smpl_feat_i = fused_tk # (1,nvh, 768)
             smpl_pos_i = smpl_pos_cut3r # (1,nvh, 2)
-     
+
+
             n_humans_i = smpl_feat_i.shape[1]
             if i == 0:
                 state_feat, state_pos = self._init_state(feat_i, pos_i)
                 mem = self.pose_retriever.mem.expand(feat_i.shape[0], -1, -1)
                 init_state_feat = state_feat.clone()
                 init_mem = mem.clone()
+
 
             if self.pose_head_flag:
                 global_img_feat_i = self._get_img_level_feat(feat_i)
@@ -1556,6 +1823,8 @@ class ARCroco3DStereo(CroCoNet):
             else:
                 pose_feat_i = None
                 pose_pos_i = None
+
+
             new_state_feat, dec, cross_attn_states = self._recurrent_rollout(
                 state_feat,
                 state_pos,
@@ -1576,6 +1845,7 @@ class ARCroco3DStereo(CroCoNet):
                 mem, global_img_feat_i, out_pose_feat_i
             )
             assert len(dec) == self.dec_depth + 1
+
             if n_humans_i > 0:
                 head_input = [
                     dec[0].float(),
@@ -1594,18 +1864,24 @@ class ARCroco3DStereo(CroCoNet):
                 ]
                 smpl_token = None
                 smpl_token_cat = None
+
             res = self._downstream_head(
                 head_input, shape, pos=pos_i, n_humans=n_humans_i, smpl_token=smpl_token_cat)
 
             # tracking
+
             num_miss_match0 = 0
             if last_smpl_tk is not None and smpl_token is not None:
-                cost_mat = -torch.cdist(last_smpl_tk, smpl_token, p=2)
+                cost_mat = -torch.cdist(last_smpl_tk, smpl_token, p=2)  # [1,n,m]
+                cost_mat = self._add_reid_to_tracking_cost(
+                    cost_mat, last_reid_feat, cur_reid_feat, last_reid_valid, cur_reid_valid
+                )
                 cost_mat = log_optimal_transport(
                     cost_mat, alpha=torch.tensor(-10.0, device=device), iters=20)
                 matches = cost_mat[:, :-1, :-1]
                 max0, max1 = matches.max(2), matches.max(1)
                 indices0, indices1 = max0.indices, max1.indices
+
                 mutual0 = torch.arange(
                     indices0.shape[1], device=device
                     )[None] == indices1.gather(1, indices0)
@@ -1622,6 +1898,9 @@ class ARCroco3DStereo(CroCoNet):
                 # get the final matching indices, invalid matches set to -1
                 indices0 = torch.where(valid0, indices0, indices0.new_tensor(-1)) # [1, n] current frame matches for last frame
                 indices1 = torch.where(valid1, indices1, indices1.new_tensor(-1)) # [1, m] last frame matches for current frame
+                cur_reid_feat, cur_reid_valid = self._smooth_current_reid_features(
+                    cur_reid_feat, cur_reid_valid, last_reid_feat, last_reid_valid, indices1, valid1
+                )
 
                 smpl_id = indices1.new_full(indices1.shape, -1) # 1,m
                 valid_match1 = indices1[valid1]
@@ -1652,15 +1931,42 @@ class ARCroco3DStereo(CroCoNet):
                     miss_match_tk0 = last_smpl_tk[~valid0][None]
                     last_smpl_id = torch.cat([smpl_id, miss_match_id0], dim=1)
                     last_smpl_tk = torch.cat([smpl_token, miss_match_tk0], dim=1)
+                    if cur_reid_feat is not None and last_reid_feat is not None:
+                        miss_reid_feat0 = last_reid_feat[~valid0][None]
+                        miss_reid_valid0 = last_reid_valid[~valid0][None]
+                        last_reid_feat = torch.cat([cur_reid_feat, miss_reid_feat0], dim=1)
+                        last_reid_valid = torch.cat([cur_reid_valid, miss_reid_valid0], dim=1)
+                    elif cur_reid_feat is not None:
+                        num_missing = miss_match_tk0.shape[1]
+                        missing_feat = cur_reid_feat.new_zeros(
+                            cur_reid_feat.shape[0], num_missing, cur_reid_feat.shape[-1]
+                        )
+                        missing_valid = cur_reid_valid.new_zeros(cur_reid_valid.shape[0], num_missing)
+                        last_reid_feat = torch.cat([cur_reid_feat, missing_feat], dim=1)
+                        last_reid_valid = torch.cat([cur_reid_valid, missing_valid], dim=1)
+                    else:
+                        last_reid_feat = None
+                        last_reid_valid = None
                 else:
                     last_smpl_tk = smpl_token.clone()
                     last_smpl_id = smpl_id.clone()
+                    if cur_reid_feat is not None:
+                        last_reid_feat = cur_reid_feat.clone()
+                        last_reid_valid = cur_reid_valid.clone()
+                    else:
+                        last_reid_feat = None
+                        last_reid_valid = None
+
 
             if smpl_id is not None:
                 res['smpl_id'] = smpl_id
 
+            if smpl_token is not None:
+                res['smpl_token'] = smpl_token.detach()
+
             if self.msk_head_flag:
                 res['msk'] = msks
+            res['reid_bbox'] = reid_bbox[None]
             res_cpu = to_cpu({**res, 'smpl_scores': scores, 'smpl_loc': loc[None]})
             ress.append(res_cpu)
             # ress.append(res)
@@ -1675,6 +1981,7 @@ class ARCroco3DStereo(CroCoNet):
             else:
                 update_mask = img_mask
             update_mask = update_mask[:, None, None].float()
+
 
             if use_ttt3r and i != 0 and not reset_mask:
                 cross_attn_states = rearrange(torch.cat(cross_attn_states, dim=0), 'l h nstate nimg -> 1 nstate nimg (l h)').mean(dim=(-1, -2))
@@ -1695,7 +2002,7 @@ class ARCroco3DStereo(CroCoNet):
                     1 - reset_mask
                 )
                 mem = init_mem * reset_mask + mem * (1 - reset_mask)
-           
+
         if ret_state:
             return ress, views, all_state_args
         return ress, views
@@ -1738,7 +2045,7 @@ class ARCroco3DStereo(CroCoNet):
             shape = shapes
             feat_i = img_out[-1]
             pos_i = img_pos
-            
+
             # MHMR vit
             imgs_mhmr = view["img_mhmr"].unsqueeze(0)  # Shape: (1, batch_size, C, H, W)
             imgs_mhmr = imgs_mhmr.view(
@@ -1783,7 +2090,7 @@ class ARCroco3DStereo(CroCoNet):
             queries_xy = self.cross_queries_x[h_id] + self.cross_queries_y[w_id]
             # Add the embedding to the central features.
             feat_central_mhmr = feat_central_mhmr + queries_xy # [nhv, 1123]
-            # Inject leared embeddings for key/values at detected locations. 
+            # Inject leared embeddings for key/values at detected locations.
             values_xy = self.cross_values_x[h_id] + self.cross_values_y[w_id]
             feat_all[img_id, :, h_id, w_id] += values_xy  # [bs, 1123, nh, nw]
             feat_all = rearrange(feat_all, "b c h w -> b (h w) c") # (num_view * bs, nh*nw, 1024)
@@ -1791,20 +2098,20 @@ class ARCroco3DStereo(CroCoNet):
             # Get initial smpl token from MHMR
             expand = lambda x: x.expand(*feat_central_mhmr.shape[:-1] , -1)
             pred_body_pose, pred_betas, pred_cam, pred_expression = [expand(x) for x in
-                    [self.downstream_head.init_body_pose, 
-                    self.downstream_head.init_betas, 
-                    self.downstream_head.init_cam, 
+                    [self.downstream_head.init_body_pose,
+                    self.downstream_head.init_betas,
+                    self.downstream_head.init_cam,
                     self.downstream_head.init_expression,
                     ]]
             feat_central_mhmr = torch.cat([
-                feat_central_mhmr, pred_body_pose, pred_betas, pred_cam, 
+                feat_central_mhmr, pred_body_pose, pred_betas, pred_cam,
                 ], dim=-1)  # training: [bs, 10, 1454]; inference: [nhv, 1454]
 
             smpl_tk_mhmr = self.transformer(
-                feat_central_mhmr.unsqueeze(0), 
-                context=feat_all, 
+                feat_central_mhmr.unsqueeze(0),
+                context=feat_all,
                 mask=None) # inference:[1, nhv, 1024]
-            
+
             smpl_feat_i = smpl_tk_mhmr # (1,nvh, 768)
 
             n_humans_i = smpl_feat_i.shape[1]
