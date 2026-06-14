@@ -1,29 +1,11 @@
-<h2 align="center">
-  <img src="https://github.com/user-attachments/assets/11fde037-40f6-4406-aa31-b35ae7f2d381" height="24" style="vertical-align: bottom; margin-right: 0px;" />
-  <a href="https://fanegg.github.io/Human3R">Human3R: Everyone Everywhere All at Once</a>
-</h2>
+# Human3R ReID Demo
 
-<h5 align="center">
+This repository is based on [Human3R](https://github.com/fanegg/Human3R) and keeps the original Human3R environment setup unchanged. The main entry point for this version is `run_demo.sh`.
 
-[![arXiv](https://img.shields.io/badge/Arxiv-2510.06219-b31b1b.svg?logo=arXiv)](https://arxiv.org/abs/2510.06219) 
-[![Home Page](https://img.shields.io/badge/Project-Website-C27185.svg)](https://fanegg.github.io/Human3R) 
-[![X](https://img.shields.io/badge/@Yue%20Chen-black?logo=X)](https://twitter.com/faneggchen)  [![Bluesky](https://img.shields.io/badge/@Yue%20Chen-white?logo=Bluesky)](https://bsky.app/profile/fanegg.bsky.social)
+Compared with the original demo, this version focuses on two practical improvements:
 
-
-[Yue Chen](https://fanegg.github.io/),
-[Xingyu Chen](https://rover-xingyu.github.io/)*,
-[Yuxuan Xue](https://yuxuan-xue.com/),
-[Anpei Chen](https://apchenstu.github.io/),
-[Yuliang Xiu](https://xiuyuliang.cn/)†,
-[Gerard Pons-Moll](https://virtualhumans.mpi-inf.mpg.de/)
-</h5>
-
-<div align="center">
-TL;DR: Inference with One model, One stage; Training in One day using One GPU
-</div>
-<br>
-
-https://github.com/user-attachments/assets/47fc7ecf-5235-471c-84b9-ccfeca6d56ea
+- SMPL ID correction: adds geometry/token-based SMPL identity tracking and stabilization to reduce ID switches across frames.
+- Web visualization export: the viser visualization page can directly export and download the corresponding visualization result.
 
 ## Getting Started
 
@@ -69,66 +51,78 @@ bash scripts/fetch_smplx.sh
 hf download faneggg/human3r human3r_896L.pth --local-dir ./src
 ```
 
-### Inference Demo
+## Demo
 
-To run the inference demo, you can use the following command:
+Use `run_demo.sh` as the demo entry point:
+
 ```bash
-# input can be a folder or a video
-# the following script will run inference with Human3R and visualize the output with viser on port 8080
-CUDA_VISIBLE_DEVICES=0 python demo.py --model_path MODEL_PATH --size 512 \
-    --seq_path SEQ_PATH --output_dir OUT_DIR --subsample 1 --use_ttt3r \
-    --vis_threshold 2 --downsample_factor 1 --reset_interval 100
-
-# Example:
-# To save the results, append `--save --output_dir tmp` to the command.
-CUDA_VISIBLE_DEVICES=0 python demo.py --model_path src/human3r_896L.pth \
-    --size 512 --seq_path examples/GoodMornin1.mp4 \
-    --subsample 1 --use_ttt3r --vis_threshold 2 \
-    --downsample_factor 1 --reset_interval 100
-
+bash run_demo.sh <video_path> [start_time] [end_time]
 ```
 
-### Evaluation
-#### 3dpw-oc
-CUDA_VISIBLE_DEVICES=0 accelerate launch --num_processes 1 --main_process_port 29550 eval/global_human/launch.py \
-  --weights src/human3r_896L.pth \
-  --output_dir eval_results/global_human/3dpw_oc_human3r_896L \
-  --eval_dataset 3dpw-oc \
-  --size 512 \
-  --reset_interval 100 \
-  --use_ttt3r
+The script will:
 
-#### 3dpw-pc
-CUDA_VISIBLE_DEVICES=0 accelerate launch --num_processes 1 --main_process_port 29551 eval/global_human/launch.py \
-  --weights src/human3r_896L.pth \
-  --output_dir eval_results/global_human/3dpw_pc_human3r_896L \
-  --eval_dataset 3dpw-pc \
-  --size 512 \
-  --reset_interval 100 \
-  --use_ttt3r
+- save the input or clipped source video to `output/<video_name>/original_clip.mp4`;
+- run `demo.py` with `src/human3r_896L.pth`;
+- enable saving, rendering, and rendered-video output;
+- launch the viser web visualization.
 
-### Model Cards
-Please refer to the [inference.md](docs/inference.md) for using different backbones.
+`run_demo.sh` also uses `ffmpeg` and `ffprobe` to save clips and concatenate videos, so make sure they are available in your shell.
 
-### Training
-Please refer to the [train.md](docs/train.md) for more details.
+### Test Examples
+
+Example 1: run the bundled example video.
+
+```bash
+bash run_demo.sh examples/GoodMornin1.mp4
+```
+
+Example 2: run only a clipped segment of the bundled example video.
+
+```bash
+bash run_demo.sh examples/GoodMornin1.mp4 00:00:00 00:00:15
+```
+
+The results will be written to `output/GoodMornin1/` or, if that directory already exists, to an auto-incremented directory such as `output/GoodMornin1_1/`.
+
+### Two-Video Concatenation
+
+`run_demo.sh` can also concatenate two videos and then run inference:
+
+```bash
+bash run_demo.sh <video1_path> <video2_path>
+```
+
+or concatenate selected time ranges:
+
+```bash
+bash run_demo.sh <video1_path> <video1_start> <video1_end> <video2_path> <video2_start> <video2_end>
+```
+
+## Visualization And Download
+
+After the demo starts, open the viser page printed in the terminal. The page provides controls for switching visualization modes, inspecting the reconstructed humans and scene, and exporting the current visualization result.
+
+Use the export/download button in the web UI to download the generated visualization video directly from the browser. The corresponding files are also saved under the demo output directory.
+
+## Main Changes
+
+### SMPL ID Correction
+
+This version applies SMPL track stabilization in `demo.py` after Human3R inference. It uses SMPL geometry, shape consistency, token similarity, and temporal smoothing to keep person IDs more stable across frames.
+
+### Web Result Download
+
+The viser viewer in `viser_utils.py` supports exporting the visualization result and, when the installed viser version supports it, sending the generated file to the browser as a direct download.
+
+## Notes
+
+- The default model path in `run_demo.sh` is `src/human3r_896L.pth`.
+- The default GPU setting is `CUDA_VISIBLE_DEVICES=0`.
+- The default output root is `output/`.
+- For details about the original Human3R model, training, and evaluation, refer to the upstream [Human3R project](https://github.com/fanegg/Human3R).
 
 ## Acknowledgements
-Our code is based on the following awesome repositories:
 
-- [CUT3R](https://github.com/CUT3R/CUT3R), [TTT3R](https://github.com/Inception3D/TTT3R), [Multi-HMR](https://github.com/naver/multi-hmr), [PromptHMR](https://github.com/yufu-wang/PromptHMR), [GVHMR](https://github.com/zju3dv/GVHMR), [MonST3R](https://github.com/Junyi42/monst3r.git), [Easi3R](https://github.com/Inception3D/Easi3R), [DUSt3R](https://github.com/naver/dust3r), [Viser](https://github.com/nerfstudio-project/viser), [BEDLAM](https://github.com/pixelite1201/BEDLAM)
+This repository is built on top of Human3R and its dependencies, including CUT3R, TTT3R, Multi-HMR, PromptHMR, GVHMR, MonST3R, Easi3R, DUSt3R, Viser, and BEDLAM.
 
-We thank the authors for releasing their code!
-
-## Citation
-
-If you find our work useful, please cite:
-
-```bibtex
-@article{chen2025human3r,
-    title={Human3R: Everyone Everywhere All at Once},
-    author={Chen, Yue and Chen, Xingyu and Xue, Yuxuan and Chen, Anpei and Xiu, Yuliang and Gerard, Pons-Moll},
-    journal={arXiv preprint arXiv:2510.06219},
-    year={2025}
-    }
-```
+We thank the original authors for releasing their code.
