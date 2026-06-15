@@ -11,10 +11,10 @@ Compared with the original demo, this version focuses on two practical improveme
 
 ### Installation
 
-1. Clone Human3R.
+1. Clone this repository.
 ```bash
-git clone https://github.com/fanegg/Human3R.git
-cd Human3R
+git clone https://github.com/huangyc2002/human3r_reid.git
+cd human3r_reid
 ```
 
 2. Create the environment.
